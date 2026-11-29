@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 
@@ -32,11 +33,24 @@ class ArtifactAuditTests(unittest.TestCase):
             "status": status, "attempts": [], "api_calls": [],
         }
 
-    def write_archive(self, run_id, entries, artifact_id=None, filename=None):
+    def write_archive(self, run_id, entries, artifact_id=None, filename=None,
+                      complete_functional_passes=True):
         directory = self.runs if filename else self.runs / f"qwen-new-run-{run_id}"
         directory.mkdir(parents=True, exist_ok=True)
         suffix = f"-{artifact_id}" if artifact_id is not None else ""
         path = directory / (filename or f"qwen-new-artifact-{run_id}{suffix}.zip")
+        entries = dict(entries)
+        if complete_functional_passes:
+            for member, content in list(entries.items()):
+                if not member.endswith("generation-record.json"):
+                    continue
+                record = json.loads(content)
+                if record.get("status") != "FUNCTIONAL_PASS":
+                    continue
+                prefix = member.rsplit("/", 1)[0] + "/" if "/" in member else ""
+                for mode in ("write", "verify"):
+                    entries.setdefault(prefix + f"functional/{mode}.log",
+                                       json.dumps({"event": "worker_exit", "returncode": 0}) + "\n")
         with zipfile.ZipFile(path, "w") as zf:
             for name, content in entries.items():
                 zf.writestr(name, content)
@@ -119,11 +133,55 @@ class ArtifactAuditTests(unittest.TestCase):
     def test_latest_known_run_wins(self):
         member = "test-model/nonreasoning/B-complete/seed-11/generation-record.json"
         self.write_archive(70, {member: json.dumps(self.record(status="API_ERROR"))})
-        self.write_archive(71, {member: json.dumps(self.record(status="BUILD_FAIL"))})
+        latest = self.record(status="BUILD_FAIL")
+        source = b"source\n"
+        latest["attempts"] = [{"round": 0, "returncode": 1, "source": "source.cpp",
+                               "source_sha256": hashlib.sha256(source).hexdigest(),
+                               "build_log": "build.log"}]
+        self.write_archive(71, {member: json.dumps(latest),
+                                member.rsplit("/", 1)[0] + "/source.cpp": source,
+                                member.rsplit("/", 1)[0] + "/build.log": "source.cpp:1: error: invalid\n"})
         outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
         artifact = outputs["qwen-new-generation-artifact-audit.json"]["api"]
         self.assertEqual(artifact["unique_completed_records"], 1)
         self.assertEqual(artifact["unique_status_counts"], {"BUILD_FAIL": 1})
+        self.assertEqual(artifact["accounting"]["terminal_model_outcome_records"], 1)
+
+    def test_build_fail_requires_failed_attempts_and_build_logs(self):
+        cases = ("attemptless", "missing_log", "successful_attempt", "verified_failure")
+        source = b"source\n"
+        library = b"library\n"
+        for index, case in enumerate(cases):
+            seed = 120 + index
+            directory = f"test-model/nonreasoning/B-complete/seed-{seed}/"
+            record = self.record(status="BUILD_FAIL")
+            record["requested_seed"] = seed
+            entries = {directory + "generation-record.json": json.dumps(record)}
+            if case != "attemptless":
+                record["attempts"] = [{"round": 0, "returncode": 1, "source": "source.cpp",
+                                       "source_sha256": hashlib.sha256(source).hexdigest()}]
+                entries[directory + "source.cpp"] = source
+                if case != "missing_log":
+                    record["attempts"][0]["build_log"] = "build.log"
+                    entries[directory + "build.log"] = "source.cpp:1: error: invalid source\n"
+            if case == "successful_attempt":
+                record["attempts"].append({"round": 1, "returncode": 0, "source": "source.cpp",
+                                           "source_sha256": hashlib.sha256(source).hexdigest(),
+                                           "library": "libtidekv.so",
+                                           "library_sha256": hashlib.sha256(library).hexdigest()})
+                entries[directory + "libtidekv.so"] = library
+            entries[directory + "generation-record.json"] = json.dumps(record)
+            self.write_archive(120 + index, entries)
+        outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+        artifact = outputs["qwen-new-generation-artifact-audit.json"]["api"]
+        self.assertEqual(artifact["accounting"]["integrity_failure_records"], 3)
+        self.assertEqual(artifact["accounting"]["terminal_model_outcome_records"], 1)
+        failure = outputs["qwen-new-generation-failure-audit.json"]["api"]
+        self.assertEqual(failure["audited_status_counts"],
+                         {"BUILD_FAIL": 1, "EVALUATION_ERROR": 3})
+        self.assertEqual(failure["terminal_build_failure_counts"], {"compiler_error": 1})
+        self.assertEqual(len(failure["build_failures"]), 1)
+        self.assertEqual(failure["hash_checks"]["missing_references"], {"build_log": 1})
 
     def test_known_run_id_wins_over_unknown_archive(self):
         unknown = {"identity": ("test", False, "B-complete.md", 11),
@@ -153,6 +211,32 @@ class ArtifactAuditTests(unittest.TestCase):
         self.assertEqual(accounting["verified_build_success_records"], 0)
         self.assertEqual(accounting["unverified_build_attempt_records"], 1)
         self.assertEqual(accounting["distinct_built_library_count"], 0)
+
+    def test_integrity_failure_excludes_build_and_binary_aggregates(self):
+        directory = "test-model/nonreasoning/B-complete/seed-11/"
+        record = self.record(status="BUILD_PASS")
+        record["functional"] = []
+        record["attempts"] = [{"round": 0, "returncode": 0, "source": "source.cpp",
+                               "source_sha256": hashlib.sha256(b"source\n").hexdigest(),
+                               "library": "libtidekv.so",
+                               "library_sha256": hashlib.sha256(b"library\n").hexdigest()}]
+        self.write_archive(60, {directory + "generation-record.json": json.dumps(record),
+                                directory + "source.cpp": "source\n",
+                                directory + "libtidekv.so": "library\n"}, artifact_id=101)
+        outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+        artifact = outputs["qwen-new-generation-artifact-audit.json"]
+        accounting = artifact["open_weight"]["accounting"]
+        self.assertEqual(accounting["integrity_failure_records"], 1)
+        self.assertEqual(accounting["verified_build_success_records"], 0)
+        self.assertEqual(accounting["distinct_built_library_count"], 0)
+        self.assertEqual(accounting["abi_loadable_records"], 0)
+        self.assertEqual(artifact["open_weight"]["unique_implementation_sha256"], 0)
+        self.assertEqual(artifact["combined_archived"]["unique_implementation_sha256"], 0)
+        binary = outputs["qwen-new-open-weight-binary-audit.json"]
+        self.assertEqual(binary["nominal_load_attempts"], 0)
+        self.assertEqual(binary["effective_implementation_count"], 0)
+        self.assertEqual(binary["abi_loadable_implementation_count"], 0)
+        self.assertEqual(binary["records"], [])
 
     def test_duplicate_generation_record_keys_are_rejected(self):
         payload = json.dumps(self.record())[:-1] + ',"status":"BUILD_PASS"}'
@@ -226,6 +310,20 @@ class ArtifactAuditTests(unittest.TestCase):
         archive.write_bytes(payload)
         with self.assertRaisesRegex(ValueError, "CRC failure"):
             AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+
+    def test_zip_aggregate_expansion_limit_is_rejected(self):
+        self.write_archive(66, {"a.bin": b"123", "b.bin": b"456"},
+                           filename="qwen-new-api-empty.zip")
+        with mock.patch.object(AUDIT, "MAX_ARCHIVE_EXPANDED_BYTES", 5):
+            with self.assertRaisesRegex(ValueError, "expanded size exceeds safety limit"):
+                AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+
+    def test_zip_member_count_limit_is_rejected(self):
+        self.write_archive(66, {"a.bin": b"1", "b.bin": b"2"},
+                           filename="qwen-new-api-empty.zip")
+        with mock.patch.object(AUDIT, "MAX_ARCHIVE_MEMBERS", 1):
+            with self.assertRaisesRegex(ValueError, "member count exceeds safety limit"):
+                AUDIT.audit(self.runs, self.spec_root, GENERATOR)
 
     def test_unverified_functional_pass_is_an_evaluation_error(self):
         directory = "test-model/nonreasoning/B-complete/seed-11/"
@@ -416,6 +514,115 @@ class ArtifactAuditTests(unittest.TestCase):
         failure = outputs["qwen-new-generation-failure-audit.json"]["api"]
         self.assertEqual(failure["audited_status_counts"], {"EVALUATION_ERROR": 1})
 
+    def test_functional_pass_rejects_malformed_worker_exit(self):
+        cases = ({"mode": "verify", "returncode": "-6"},
+                 {"mode": "verify", "returncode": True},
+                 {"mode": "verify", "returncode": 1.5},
+                 {"mode": "other", "returncode": -6})
+        for index, event in enumerate(cases):
+            seed = 130 + index
+            directory = f"test-model/nonreasoning/B-complete/seed-{seed}/"
+            record = self.record(status="FUNCTIONAL_PASS")
+            record["requested_seed"] = seed
+            record["functional"] = {"returncode": 0, "l1_pass": True, "l2_pass": True, "l3_pass": True}
+            record["attempts"] = [{"round": 0, "returncode": 0, "source": "source.cpp",
+                                   "source_sha256": hashlib.sha256(b"source\n").hexdigest(),
+                                   "library": "libtidekv.so",
+                                   "library_sha256": hashlib.sha256(b"library\n").hexdigest()}]
+            self.write_archive(130 + index, {
+                directory + "generation-record.json": json.dumps(record),
+                directory + "source.cpp": "source\n",
+                directory + "libtidekv.so": "library\n",
+                directory + "functional/verify.log": json.dumps({"event": "worker_exit", **event}) + "\n",
+            })
+        outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+        accounting = outputs["qwen-new-generation-artifact-audit.json"]["api"]["accounting"]
+        self.assertEqual(accounting["integrity_failure_records"], len(cases))
+        self.assertEqual(accounting["terminal_model_outcome_records"], 0)
+        self.assertEqual(outputs["qwen-new-api-functional-failure-audit.json"]["records"], [])
+
+    def test_worker_exit_mode_is_optional_when_log_role_is_known(self):
+        directory = "test-model/nonreasoning/B-complete/seed-11/"
+        record = self.record(status="FUNCTIONAL_PASS")
+        record["functional"] = {"returncode": 0, "l1_pass": True, "l2_pass": True, "l3_pass": True}
+        record["attempts"] = [{"round": 0, "returncode": 0, "source": "source.cpp",
+                               "source_sha256": hashlib.sha256(b"source\n").hexdigest(),
+                               "library": "libtidekv.so",
+                               "library_sha256": hashlib.sha256(b"library\n").hexdigest()}]
+        self.write_archive(43, {
+            directory + "generation-record.json": json.dumps(record),
+            directory + "source.cpp": "source\n",
+            directory + "libtidekv.so": "library\n",
+            directory + "functional/write.log": json.dumps(
+                {"event": "worker_exit", "returncode": 0}) + "\n",
+            directory + "functional/verify.log": json.dumps(
+                {"event": "worker_exit", "returncode": 0}) + "\n",
+        })
+        outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+        accounting = outputs["qwen-new-generation-artifact-audit.json"]["api"]["accounting"]
+        self.assertEqual(accounting["integrity_failure_records"], 0)
+        self.assertEqual(accounting["terminal_model_outcome_records"], 1)
+
+    def test_functional_pass_requires_both_worker_logs(self):
+        directory = "test-model/nonreasoning/B-complete/seed-11/"
+        record = self.record(status="FUNCTIONAL_PASS")
+        record["functional"] = {"returncode": 0, "l1_pass": True, "l2_pass": True, "l3_pass": True}
+        record["attempts"] = [{"round": 0, "returncode": 0, "source": "source.cpp",
+                               "source_sha256": hashlib.sha256(b"source\n").hexdigest(),
+                               "library": "libtidekv.so",
+                               "library_sha256": hashlib.sha256(b"library\n").hexdigest()}]
+        self.write_archive(43, {
+            directory + "generation-record.json": json.dumps(record),
+            directory + "source.cpp": "source\n",
+            directory + "libtidekv.so": "library\n",
+        }, complete_functional_passes=False)
+        outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+        accounting = outputs["qwen-new-generation-artifact-audit.json"]["api"]["accounting"]
+        self.assertEqual(accounting["terminal_model_outcome_records"], 0)
+        self.assertEqual(outputs["qwen-new-generation-failure-audit.json"]["api"]["audited_status_counts"],
+                         {"EVALUATION_ERROR": 1})
+
+    def test_worker_exit_mode_conflict_with_log_role_is_integrity_failure(self):
+        directory = "test-model/nonreasoning/B-complete/seed-11/"
+        record = self.record(status="FUNCTIONAL_PASS")
+        record["functional"] = {"returncode": 0, "l1_pass": True, "l2_pass": True, "l3_pass": True}
+        record["attempts"] = [{"round": 0, "returncode": 0, "source": "source.cpp",
+                               "source_sha256": hashlib.sha256(b"source\n").hexdigest(),
+                               "library": "libtidekv.so",
+                               "library_sha256": hashlib.sha256(b"library\n").hexdigest()}]
+        self.write_archive(43, {
+            directory + "generation-record.json": json.dumps(record),
+            directory + "source.cpp": "source\n",
+            directory + "libtidekv.so": "library\n",
+            directory + "functional/verify.log": json.dumps(
+                {"event": "worker_exit", "mode": "write", "returncode": 0}) + "\n",
+        })
+        outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+        accounting = outputs["qwen-new-generation-artifact-audit.json"]["api"]["accounting"]
+        self.assertEqual(accounting["integrity_failure_records"], 1)
+        self.assertEqual(accounting["terminal_model_outcome_records"], 0)
+
+    def test_failure_worker_mode_is_inferred_from_log_role(self):
+        directory = "test-model/nonreasoning/B-complete/seed-11/"
+        record = self.record(status="FUNCTIONAL_FAIL")
+        record["attempts"] = [{"round": 0, "returncode": 0, "source": "source.cpp",
+                               "source_sha256": hashlib.sha256(b"source\n").hexdigest(),
+                               "library": "libtidekv.so",
+                               "library_sha256": hashlib.sha256(b"library\n").hexdigest()}]
+        self.write_archive(43, {
+            directory + "generation-record.json": json.dumps(record),
+            directory + "source.cpp": "source\n",
+            directory + "libtidekv.so": "library\n",
+            directory + "functional/write.log": json.dumps(
+                {"event": "worker_exit", "returncode": 0}) + "\n",
+            directory + "functional/verify.log": json.dumps(
+                {"event": "worker_exit", "returncode": -6}) + "\n",
+        })
+        outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+        functional = outputs["qwen-new-api-functional-failure-audit.json"]
+        self.assertEqual(functional["records"][0]["worker"], "verify")
+        self.assertEqual(functional["records"][0]["returncode"], -6)
+
     def test_functional_pass_rejects_recorded_failure_stage(self):
         directory = "test-model/nonreasoning/B-complete/seed-11/"
         cases = (("functional", "worker_signal"), ("record", "worker_signal"),
@@ -467,7 +674,7 @@ class ArtifactAuditTests(unittest.TestCase):
         self.assertEqual(functional["records"][0]["worker"], "verify")
         self.assertEqual(functional["first_failing_invariant_counts"], {"lost_acknowledged_write": 1})
 
-    def test_non_object_worker_json_is_ignored(self):
+    def test_malformed_worker_exit_invalidates_otherwise_valid_failure(self):
         directory = "test-model/nonreasoning/B-complete/seed-11/"
         record = self.record(status="FUNCTIONAL_FAIL")
         record["attempts"] = [{"round": 0, "returncode": 0, "source": "source.cpp",
@@ -487,9 +694,10 @@ class ArtifactAuditTests(unittest.TestCase):
             directory + "functional/verify.log": worker_log,
         })
         outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
-        functional = outputs["qwen-new-api-functional-failure-audit.json"]
-        self.assertEqual(functional["records"][0]["returncode"], -6)
-        self.assertEqual(functional["records"][0]["worker"], "verify")
+        accounting = outputs["qwen-new-generation-artifact-audit.json"]["api"]["accounting"]
+        self.assertEqual(accounting["integrity_failure_records"], 1)
+        self.assertEqual(accounting["terminal_model_outcome_records"], 0)
+        self.assertEqual(outputs["qwen-new-api-functional-failure-audit.json"]["records"], [])
 
     def test_partial_token_usage_is_not_a_known_record_total(self):
         records = [{"api_calls": [{"total_tokens": 10}, {"total_tokens": None}],
@@ -682,6 +890,35 @@ class ArtifactAuditTests(unittest.TestCase):
         outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
         accounting = outputs["qwen-new-generation-artifact-audit.json"]["api"]["accounting"]
         self.assertEqual(accounting["integrity_failure_records"], len(cases))
+
+    def test_non_object_attempts_and_api_calls_fail_without_crashing_summaries(self):
+        for index, status in enumerate(("BUILD_PASS", "API_ERROR")):
+            seed = 140 + index
+            directory = f"test-model/nonreasoning/B-complete/seed-{seed}/"
+            record = self.record(status=status)
+            record["requested_seed"] = seed
+            entries = {directory + "generation-record.json": json.dumps(record)}
+            if status == "BUILD_PASS":
+                record["attempts"] = [None, {"round": 0, "returncode": 0, "source": "source.cpp",
+                                             "source_sha256": hashlib.sha256(b"source\n").hexdigest(),
+                                             "library": "libtidekv.so",
+                                             "library_sha256": hashlib.sha256(b"library\n").hexdigest()}]
+                entries[directory + "source.cpp"] = "source\n"
+                entries[directory + "libtidekv.so"] = "library\n"
+            else:
+                record["api_calls"] = [None]
+                record["total_tokens"] = 0
+            entries[directory + "generation-record.json"] = json.dumps(record)
+            self.write_archive(140 + index, entries)
+        outputs = AUDIT.audit(self.runs, self.spec_root, GENERATOR)
+        artifact = outputs["qwen-new-generation-artifact-audit.json"]
+        accounting = artifact["combined_archived"]["accounting"]
+        self.assertEqual(accounting["integrity_failure_records"], 2)
+        self.assertEqual(accounting["provider_failure_records"], 0)
+        self.assertEqual(accounting["verified_build_success_records"], 0)
+        self.assertEqual(accounting["distinct_built_library_count"], 0)
+        self.assertEqual(artifact["combined_archived"]["unique_implementation_sha256"], 0)
+        self.assertEqual(outputs["qwen-new-generation-repair-token-audit.json"]["api"]["api_calls"], 0)
 
     def test_token_summary_aggregate_overflow_is_unknown(self):
         records = [

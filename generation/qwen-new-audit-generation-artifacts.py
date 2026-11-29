@@ -19,6 +19,8 @@ TERMINAL_STATUSES = frozenset((
 ))
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_EXPANDED_BYTES = 2 * 1024 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 250000
 
 
 def counter_dict(values):
@@ -178,10 +180,15 @@ def collect_records(runs, spec_root, classifier):
         generation_record_count = 0
         archived_record_count = 0
         with zipfile.ZipFile(archive) as zf:
+            members = zf.infolist()
             names = set(zf.namelist())
-            if len(names) != len(zf.namelist()):
+            if len(members) > MAX_ARCHIVE_MEMBERS:
+                raise ValueError(f"ZIP member count exceeds safety limit in {archive}")
+            if len(names) != len(members):
                 raise ValueError(f"duplicate ZIP member in {archive}")
-            for info in zf.infolist():
+            if sum(info.file_size for info in members) > MAX_ARCHIVE_EXPANDED_BYTES:
+                raise ValueError(f"ZIP expanded size exceeds safety limit in {archive}")
+            for info in members:
                 if info.file_size > MAX_MEMBER_BYTES or (
                         info.file_size > 1024 * 1024 and info.compress_size > 0
                         and info.file_size / info.compress_size > 2000):
@@ -229,6 +236,7 @@ def collect_records(runs, spec_root, classifier):
                 successful_sources = []
                 missing_references = Counter()
                 contract_errors = []
+                raw_status = record.get("status")
                 attempts = record.get("attempts", [])
                 api_calls = record.get("api_calls", [])
                 if not isinstance(attempts, list):
@@ -284,13 +292,26 @@ def collect_records(runs, spec_root, classifier):
                     if type(returncode) is not int or returncode == 0:
                         continue
                     log_name = attempt.get("build_log")
-                    if log_name and safe_member(directory, log_name) in names:
-                        text = zf.read(safe_member(directory, log_name)).decode("utf-8", errors="replace")
-                        errors = [line.strip() for line in text.splitlines()
-                                  if "error:" in line.lower() or "undefined reference" in line.lower()]
-                        build_diagnostics.append({"round": attempt.get("round"),
-                                                  "failure_class": attempt.get("failure_class"),
-                                                  "diagnostics": errors[:8]})
+                    if not isinstance(log_name, str) or not log_name:
+                        missing_references["build_log"] += 1
+                        contract_errors.append("failed_attempt_build_log_missing")
+                        continue
+                    log_member = safe_member(directory, log_name)
+                    if log_member not in names:
+                        missing_references["build_log"] += 1
+                        contract_errors.append("failed_attempt_build_log_missing")
+                        continue
+                    text = zf.read(log_member).decode("utf-8", errors="replace")
+                    errors = [line.strip() for line in text.splitlines()
+                              if "error:" in line.lower() or "undefined reference" in line.lower()]
+                    build_diagnostics.append({"round": attempt.get("round"),
+                                              "failure_class": attempt.get("failure_class"),
+                                              "diagnostics": errors[:8]})
+                attempts = [attempt for attempt in attempts if isinstance(attempt, dict)]
+                if raw_status == "BUILD_FAIL" and (
+                        not attempts or any(attempt.get("returncode") == 0 for attempt in attempts)
+                        or successful_libraries):
+                    contract_errors.append("build_fail_evidence_inconsistent")
                 recorded_total = record.get("total_tokens")
                 if recorded_total is not None and not valid_token_number(recorded_total):
                     contract_errors.append("record_total_tokens_invalid")
@@ -342,6 +363,7 @@ def collect_records(runs, spec_root, classifier):
                                 contract_errors.append(f"api_{field}_response_mismatch")
                     else:
                         missing_references["response"] += 1
+                api_calls = [call for call in api_calls if isinstance(call, dict)]
                 if recorded_total is not None:
                     call_totals = [call.get("total_tokens") for call in api_calls
                                    if isinstance(call, dict)]
@@ -357,30 +379,46 @@ def collect_records(runs, spec_root, classifier):
                             if not valid_token_number(expected_total) or recorded_total != expected_total:
                                 contract_errors.append("record_total_tokens_mismatch")
                 log_text = ""
-                worker_text = ""
+                log_sources = []
                 if directory + "qwen-new-functional.log" in names:
                     log_text = zf.read(directory + "qwen-new-functional.log").decode("utf-8", errors="replace")
-                for worker_name in ("functional/write.log", "functional/verify.log"):
+                    log_sources.append((None, log_text))
+                worker_text = ""
+                worker_log_modes = set()
+                for mode, worker_name in (("write", "functional/write.log"),
+                                          ("verify", "functional/verify.log")):
                     if directory + worker_name in names:
-                        worker_text += zf.read(directory + worker_name).decode("utf-8", errors="replace") + "\n"
-                functional_text = log_text + "\n" + worker_text
+                        text = zf.read(directory + worker_name).decode("utf-8", errors="replace")
+                        worker_text += text + "\n"
+                        worker_log_modes.add(mode)
+                        log_sources.append((mode, text))
+                functional_text = "\n".join(text for _, text in log_sources)
                 worker_exits = []
-                for line in functional_text.splitlines():
-                    try:
-                        event = json.loads(line, object_pairs_hook=unique_json_object)
-                    except json.JSONDecodeError:
-                        continue
-                    except ValueError:
-                        contract_errors.append("worker_json_invalid")
-                        continue
-                    if (isinstance(event, dict) and event.get("event") == "worker_exit"
-                            and type(event.get("returncode")) is int):
-                        worker_exits.append({"mode": event.get("mode"),
-                                             "returncode": event["returncode"]})
+                for source_mode, text in log_sources:
+                    for line in text.splitlines():
+                        try:
+                            event = json.loads(line, object_pairs_hook=unique_json_object)
+                        except json.JSONDecodeError:
+                            continue
+                        except ValueError:
+                            contract_errors.append("worker_json_invalid")
+                            continue
+                        if isinstance(event, dict) and event.get("event") == "worker_exit":
+                            mode = event.get("mode")
+                            returncode = event.get("returncode")
+                            if mode not in (None, "write", "verify") or type(returncode) is not int:
+                                contract_errors.append("worker_exit_malformed")
+                                continue
+                            mode = source_mode if mode is None else mode
+                            if mode is None or (source_mode is not None and mode != source_mode):
+                                contract_errors.append("worker_exit_malformed")
+                                continue
+                            worker_exits.append({"mode": mode, "returncode": returncode})
                 failure_stage = classifier.functional_failure_stage(log_text, worker_text)
                 failed_exit = next((event for event in worker_exits if event["returncode"] != 0), None)
                 if not failure_stage and failed_exit:
                     failure_stage = "worker_signal" if failed_exit["returncode"] < 0 else "functional_worker"
+                zero_exit_modes = {event["mode"] for event in worker_exits if event["returncode"] == 0}
                 missing_symbols = sorted(set(re.findall(
                     r"undefined symbol: (tidekv_[A-Za-z0-9_]+)", functional_text)))
                 for library in successful_libraries:
@@ -391,13 +429,14 @@ def collect_records(runs, spec_root, classifier):
                 elif not isinstance(functional, dict):
                     contract_errors.append("functional_not_object")
                     functional = {}
-                raw_status = record.get("status")
                 oracle_fields = ("l1_pass", "l2_pass", "l3_pass")
                 oracle_well_formed = all(type(functional.get(key)) is bool for key in oracle_fields)
                 evaluator_returncode = functional.get("returncode")
                 functional_pass_verified = (
                     type(evaluator_returncode) is int and evaluator_returncode == 0
                     and oracle_well_formed and all(functional[key] for key in oracle_fields)
+                    and worker_log_modes == {"write", "verify"}
+                    and zero_exit_modes == {"write", "verify"}
                     and not failure_stage and failed_exit is None
                     and functional.get("failure_stage") in (None, "")
                     and record.get("failure_stage") in (None, ""))
@@ -434,7 +473,7 @@ def collect_records(runs, spec_root, classifier):
                     "contract_errors": contract_errors,
                     "build_diagnostics": build_diagnostics,
                     "terminal_build_class": (terminal_build_class(build_diagnostics[-1:])
-                                             if record.get("status") == "BUILD_FAIL" and build_diagnostics else None),
+                                             if audited_status == "BUILD_FAIL" and build_diagnostics else None),
                     "functional": functional,
                     "functional_text": functional_text,
                     "worker_text": worker_text, "worker_exits": worker_exits,
@@ -579,14 +618,15 @@ def failure_summary(raw_records, unique_records):
                 for _ in range(count)),
         },
         "terminal_build_failure_counts": counter_dict(
-            record["terminal_build_class"] for record in unique_records if record["raw_status"] == "BUILD_FAIL"),
+            record["terminal_build_class"] for record in unique_records
+            if record["audited_status"] == "BUILD_FAIL"),
         "build_failure_model_counts": counter_dict(
-            record["model"] for record in unique_records if record["raw_status"] == "BUILD_FAIL"),
+            record["model"] for record in unique_records if record["audited_status"] == "BUILD_FAIL"),
         "build_failures": [
             {"run_id": record["run_id"], "model": record["model"], "spec": record["spec"],
              "seed": record["seed"], "terminal_class": record["terminal_build_class"],
              "diagnostics": record["build_diagnostics"]}
-            for record in unique_records if record["raw_status"] == "BUILD_FAIL"],
+            for record in unique_records if record["audited_status"] == "BUILD_FAIL"],
     }
 
 
@@ -637,9 +677,10 @@ def functional_audit(records):
 
 
 def accounting(records):
+    verified_records = [record for record in records if record["integrity_verified"]]
     return {
         "nominal_generation_records": len(records),
-        "provider_failure_records": sum(record["raw_status"] in ("API_ERROR", "REPAIR_API_ERROR")
+        "provider_failure_records": sum(record["audited_status"] in ("API_ERROR", "REPAIR_API_ERROR")
                                          for record in records),
         "infrastructure_or_missing_records": sum(record["audited_status"] not in TERMINAL_STATUSES
                                                   for record in records),
@@ -651,14 +692,16 @@ def accounting(records):
         "integrity_failure_records": sum(not record["integrity_verified"] for record in records),
         "terminal_model_outcome_records": sum(record["audited_status"] in TERMINAL_STATUSES
                                                for record in records),
-        "verified_build_success_records": sum(bool(record["successful_libraries"]) for record in records),
+        "verified_build_success_records": sum(bool(record["successful_libraries"])
+                                               for record in verified_records),
         "unverified_build_attempt_records": sum(
             any(attempt.get("returncode") == 0 for attempt in record["attempts"])
             and not record["successful_libraries"] for record in records),
-        "distinct_built_library_count": len({library["library_sha256"] for record in records
+        "distinct_built_library_count": len({library["library_sha256"] for record in verified_records
                                              for library in record["successful_libraries"]}),
-        "abi_loadable_records": sum(any(not library["missing_symbols"] for library in record["successful_libraries"])
-                                    for record in records),
+        "abi_loadable_records": sum(any(not library["missing_symbols"]
+                                        for library in record["successful_libraries"])
+                                    for record in verified_records),
         "functional_evaluated_records": sum(record["audited_status"] in ("FUNCTIONAL_PASS", "FUNCTIONAL_FAIL")
                                              for record in records),
         "strict_f1_f7_evaluated_records": 0,
@@ -668,6 +711,9 @@ def accounting(records):
 def build_outputs(groups, artifacts, excluded_artifacts, classifier_path):
     latest = {group: latest_unique(records) for group, records in groups.items()}
     combined = latest_unique(groups["api"] + groups["open_weight"])
+    verified_api = [record for record in latest["api"] if record["integrity_verified"]]
+    verified_open_weight = [record for record in latest["open_weight"] if record["integrity_verified"]]
+    verified_combined = [record for record in combined if record["integrity_verified"]]
     generation_artifacts = [item for group in groups for item in artifacts[group]]
     scanned_artifacts = generation_artifacts + excluded_artifacts
     scope = ("latest unique model/reasoning-mode/spec/seed records by known run ID; duplicate archive copies "
@@ -697,7 +743,9 @@ def build_outputs(groups, artifacts, excluded_artifacts, classifier_path):
             "raw_status_counts": counter_dict(record["raw_status"] for record in groups[group]),
             "unique_completed_records": len(latest[group]),
             "unique_status_counts": counter_dict(record["raw_status"] for record in latest[group]),
-            "unique_implementation_sha256": len({library["library_sha256"] for record in latest[group]
+            "unique_implementation_sha256": len({library["library_sha256"]
+                                                 for record in (verified_api if group == "api"
+                                                                else verified_open_weight)
                                                  for library in record["successful_libraries"]}),
             "unique_model_counts": counter_dict(record["model"] for record in latest[group]),
             "unique_family_counts": counter_dict(record["family"] for record in latest[group]),
@@ -712,7 +760,7 @@ def build_outputs(groups, artifacts, excluded_artifacts, classifier_path):
             "unique_completed_records": len(combined),
             "unique_status_counts": counter_dict(record["raw_status"] for record in combined),
             "audited_status_counts": counter_dict(record["audited_status"] for record in combined),
-            "unique_implementation_sha256": len({library["library_sha256"] for record in combined
+            "unique_implementation_sha256": len({library["library_sha256"] for record in verified_combined
                                                  for library in record["successful_libraries"]}),
             "accounting": accounting(combined),
         },
@@ -733,19 +781,20 @@ def build_outputs(groups, artifacts, excluded_artifacts, classifier_path):
         **functional_audit(latest["api"]),
     }
     binary_output = {
-        "scope": ("successful latest unique open-weight build attempts; missing ABI symbols taken from loader "
-                  "diagnostics; missing-symbol loads are functional failures, not harness errors"),
-        "nominal_load_attempts": sum(len(record["successful_libraries"]) for record in latest["open_weight"]),
-        "unique_source_sha256": len({source for record in latest["open_weight"]
+        "scope": ("integrity-verified latest unique open-weight build attempts; missing ABI symbols taken from "
+                  "loader diagnostics; missing-symbol loads are functional failures, not harness errors"),
+        "nominal_load_attempts": sum(len(record["successful_libraries"])
+                                     for record in verified_open_weight),
+        "unique_source_sha256": len({source for record in verified_open_weight
                                      for source in record["successful_sources"]}),
-        "unique_library_sha256": len({library["library_sha256"] for record in latest["open_weight"]
+        "unique_library_sha256": len({library["library_sha256"] for record in verified_open_weight
                                       for library in record["successful_libraries"]}),
-        "effective_implementation_count": len({library["library_sha256"] for record in latest["open_weight"]
+        "effective_implementation_count": len({library["library_sha256"] for record in verified_open_weight
                                                for library in record["successful_libraries"]}),
-        "abi_loadable_implementation_count": len({library["library_sha256"] for record in latest["open_weight"]
+        "abi_loadable_implementation_count": len({library["library_sha256"] for record in verified_open_weight
                                                   for library in record["successful_libraries"]
                                                   if not library["missing_symbols"]}),
-        "missing_symbol_counts": counter_dict(symbol for record in latest["open_weight"]
+        "missing_symbol_counts": counter_dict(symbol for record in verified_open_weight
                                               for library in record["successful_libraries"]
                                               for symbol in library["missing_symbols"]),
         "records": [
@@ -755,7 +804,7 @@ def build_outputs(groups, artifacts, excluded_artifacts, classifier_path):
              if record["successful_libraries"] else None,
              "missing_symbols": record["successful_libraries"][0]["missing_symbols"]
              if record["successful_libraries"] else []}
-            for record in latest["open_weight"] if record["successful_libraries"]],
+            for record in verified_open_weight if record["successful_libraries"]],
     }
     cohort_output = {
         "scope": ("latest unique model/reasoning-mode/spec/seed records; provider/API failures remain missing "
