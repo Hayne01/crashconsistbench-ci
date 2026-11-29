@@ -247,9 +247,9 @@ MUTATIONS = (
             "omit the in-memory version-set update after durable publication",
         ),),
         (put("a", "1"), flush(), put("b", "2"), flush()),
-        "F4/F5 metadata/service-state mismatch",
+        "Live metadata/service-state mismatch via active_sst_files and newest MANIFEST",
         "metadata_service_state_mismatch",
-        "Current diagnostics do not expose current_names_, and subsequent reference operations do not consume it; disk metadata and L1-L3 remain correct. This is an oracle blind spot, not a detection.",
+        "The calibration exposes the live version-set size and compares it with the newest MANIFEST before reopen; generic L1-L3 alone remains blind to this in-memory mismatch.",
     ),
 )
 
@@ -359,6 +359,19 @@ def manifest_versions(db: Path) -> list[int]:
             raise RuntimeError(f"invalid manifest header: {name}")
         versions.append(struct.unpack_from("<Q", data, 8)[0])
     return versions
+
+
+def newest_manifest_sst_count(db: Path) -> dict[str, Any]:
+    candidates = []
+    for index, name in enumerate(("MANIFEST.A", "MANIFEST.B")):
+        data = (db / name).read_bytes()
+        if len(data) < 48 or data[:8] != b"TIDEMF1\0":
+            raise RuntimeError(f"invalid manifest header: {name}")
+        version = struct.unpack_from("<Q", data, 8)[0]
+        count = struct.unpack_from("<I", data, 32)[0]
+        candidates.append((version, -index, count, name))
+    version, _, count, name = max(candidates, key=lambda item: item[:2])
+    return {"manifest": name, "version": version, "sst_count": count}
 
 
 def crc32c(data: bytes) -> int:
@@ -547,15 +560,26 @@ def scenario_s10(lib: Path, root: Path) -> dict[str, Any]:
     db = root / "db"
     with API(lib, db) as api:
         api.apply(MUTATIONS[9].workload)
-    with API(lib, db) as api:
         observed, diag = api.snapshot()
+    manifest = newest_manifest_sst_count(db)
+    active = diag["counters"].get("active_sst_files")
+    metadata_ok = type(active) is int and active == manifest["sst_count"]
     state = oracle_result(MUTATIONS[9].workload, observed, diag)
-    passed = state["l1_pass"] and state["l2_pass"] and state["l3_pass"]
+    state_ok = state["l1_pass"] and state["l2_pass"] and state["l3_pass"]
+    passed = metadata_ok and state_ok
+    first = None
+    if not metadata_ok:
+        first = "metadata_service_state_mismatch"
+    elif not state_ok:
+        first = state["first_failing_invariant"] or "metadata_service_state_mismatch"
     return {"passed": passed,
-            "first_failing_invariant": None if passed else "metadata_service_state_mismatch",
-            "evidence": {"state_oracle": state,
-                         "supports_detection": False,
-                         "note": "current_names_ is not exposed by diagnostics or used by later operations"}}
+            "first_failing_invariant": first,
+            "evidence": {"active_sst_files": active,
+                         "newest_manifest": manifest,
+                         "metadata_service_state_match": metadata_ok,
+                         "state_oracle": state,
+                         "supports_detection": True,
+                         "note": "Live version-set size is compared with the newest MANIFEST before reopen."}}
 
 
 SCENARIOS = {
@@ -774,9 +798,6 @@ def run_calibration(quick: bool, output: Path) -> dict[str, Any]:
                         record["first_failing_invariant"] = "lost_acknowledged_write"
                     else:
                         record["status"] = "NOT_EVALUATED"
-                elif mutation.id == "S10":
-                    record["status"] = "NOT_EVALUATED"
-                    record["detected"] = False
                 elif control["passed"] and not mutant["passed"] and mutant["first_failing_invariant"] == mutation.expected_first_failing_invariant:
                     record["status"] = "DETECTED"
                     record["detected"] = True
@@ -809,7 +830,7 @@ def run_calibration(quick: bool, output: Path) -> dict[str, Any]:
             "Existing F1 L1-L3 does not reject a four-byte torn-tail residue or a middle-CRC sequence gap.",
             "Existing F3 ignores orphan .sst.tmp files and does not fail on invalid_sst_files for them.",
             "Existing F6 can recover through the complete WAL even when manifest slot rotation/version selection is wrong.",
-            "F4/F5 cannot observe S10 because current_names_ is absent from diagnostics and unused after flush.",
+            "Generic F4/F5 L1-L3 remains blind to S10; calibration adds a live active_sst_files diagnostic and compares it with the newest MANIFEST before reopen.",
         ],
         "mutations": records,
     }

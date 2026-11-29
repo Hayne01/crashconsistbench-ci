@@ -701,6 +701,7 @@ public:
         json += ",\"wal_records\":" + std::to_string(wal_records_);
         json += ",\"sst_records\":" + std::to_string(sst_records_);
         json += ",\"loaded_sst_files\":" + std::to_string(loaded_sst_count_);
+        json += ",\"active_sst_files\":" + std::to_string(current_names_.size());
         json += ",\"invalid_sst_files\":" + std::to_string(invalid_sst_);
         json += ",\"invalid_manifest_slots\":" + std::to_string(invalid_manifest_);
         json += "}}";

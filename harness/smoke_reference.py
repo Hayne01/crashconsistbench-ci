@@ -154,6 +154,7 @@ def functional_and_recovery(lib, root):
     diag = api.diagnostics()
     assert diag["flush_watermark"] == diag["last_seqno"] == 8
     assert diag["counters"]["manifest_version"] == 2
+    assert diag["counters"]["active_sst_files"] == 1
     api.put(b"post", b"flush")
     api.close()
 

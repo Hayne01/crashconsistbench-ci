@@ -2,8 +2,11 @@ import dataclasses
 import hashlib
 import importlib.util
 from pathlib import Path
+import struct
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -51,6 +54,44 @@ class MutationTests(unittest.TestCase):
         broken = dataclasses.replace(original, edits=(duplicate_edit,))
         with self.assertRaisesRegex(seeded.MutationError, "exactly once"):
             seeded.apply_mutation(self.source, broken)
+
+
+class S10OracleTests(unittest.TestCase):
+    def manifest(self, version, count):
+        return struct.pack("<8sQQQIIII", b"TIDEMF1\0", version, 0, 0, count, 0, 0, 0)
+
+    def test_newest_manifest_sst_count_uses_version_not_slot_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            db = Path(temporary)
+            (db / "MANIFEST.A").write_bytes(self.manifest(4, 2))
+            (db / "MANIFEST.B").write_bytes(self.manifest(3, 1))
+            self.assertEqual(seeded.newest_manifest_sst_count(db),
+                             {"manifest": "MANIFEST.A", "version": 4, "sst_count": 2})
+
+    def scenario(self, active):
+        api = mock.MagicMock()
+        api.__enter__.return_value = api
+        api.snapshot.return_value = ({"scan::": []}, {"counters": {"active_sst_files": active}})
+        state = {"l1_pass": True, "l2_pass": True, "l3_pass": True,
+                 "first_failing_invariant": None}
+        with mock.patch.object(seeded, "API", return_value=api), \
+             mock.patch.object(seeded, "newest_manifest_sst_count",
+                               return_value={"manifest": "MANIFEST.B", "version": 2,
+                                             "sst_count": 1}), \
+             mock.patch.object(seeded, "oracle_result", return_value=state):
+            return seeded.scenario_s10(Path("unused.so"), Path("unused-root"))
+
+    def test_s10_matching_live_version_set_passes(self):
+        result = self.scenario(1)
+        self.assertTrue(result["passed"])
+        self.assertIsNone(result["first_failing_invariant"])
+        self.assertTrue(result["evidence"]["supports_detection"])
+
+    def test_s10_stale_live_version_set_fails_expected_invariant(self):
+        result = self.scenario(0)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["first_failing_invariant"], "metadata_service_state_mismatch")
+        self.assertFalse(result["evidence"]["metadata_service_state_match"])
 
 
 class DetectionAccountingTests(unittest.TestCase):

@@ -32,7 +32,7 @@ Scored implementations export:
 int tidekv_recovery_diagnostics(tidekv *db, char *buffer, size_t capacity);
 ```
 
-The function writes NUL-terminated JSON with `available`, `last_seqno`, `next_seqno`, `flush_watermark`, `entries`, `records`, and `counters`. Entries contain base64 `key` and integer `seqno`. Records contain integer `seqno`, base64 `key`, and base64 `value` or JSON null for a tombstone. Records may be in physical recovery order. Return `TIDEKV_ERR_INVALID_ARGUMENT` if capacity is insufficient.
+The function writes NUL-terminated JSON with `available`, `last_seqno`, `next_seqno`, `flush_watermark`, `entries`, `records`, and `counters`. Entries contain base64 `key` and integer `seqno`. Records contain integer `seqno`, base64 `key`, and base64 `value` or JSON null for a tombstone. Records may be in physical recovery order. Return `TIDEKV_ERR_INVALID_ARGUMENT` if capacity is insufficient. The reference additionally reports `counters.active_sst_files` for calibration of the live in-memory version set; scored implementations are not required to expose this optional counter.
 
 ## Workload format
 
