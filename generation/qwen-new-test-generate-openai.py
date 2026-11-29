@@ -57,6 +57,9 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(generation.functional_failure_stage(
             "RuntimeError: verify worker failed with -6"), "worker_signal")
         self.assertIsNone(generation.functional_failure_stage("Traceback: harness bug\n"))
+        self.assertEqual(generation.functional_failure_stage(
+            "", '{"event":"worker_exit","mode":"verify","returncode":0,"returncode":-6}\n'),
+            "functional_worker")
 
     def test_standard_request_records_seed_and_temperature(self):
         args = mock.Mock(model="test-model", reasoning=False, max_tokens=100,
@@ -223,6 +226,255 @@ class GenerationTests(unittest.TestCase):
             self.assertEqual(record["http_status"], 429)
             self.assertEqual(record["provider_error"], error.provider_body)
             self.assertEqual(record["retry_after"], "1")
+
+    def test_falsey_malformed_usage_is_rejected(self):
+        for usage in (0, False, [], ""):
+            with self.subTest(usage=usage), self.assertRaisesRegex(ValueError, "usage is malformed"):
+                generation.response_details({"choices": [{"message": {"content": "source"}}],
+                                             "usage": usage})
+        for details in (0, False, [], ""):
+            with self.subTest(details=details), self.assertRaisesRegex(ValueError, "usage is malformed"):
+                generation.response_details({
+                    "choices": [{"message": {"content": "source"}}],
+                    "usage": {"completion_tokens_details": details},
+                })
+
+    def test_huge_token_usage_is_recorded_without_losing_generation_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "sample"
+            argv = ["generate", "--model", "test-model", "--family", "test",
+                    "--out", str(out), "--repair-rounds", "0"]
+            response = {"choices": [{"message": {"content": "int value;"}}],
+                        "usage": {"total_tokens": 10 ** 1000}}
+            with mock.patch("sys.argv", argv), \
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), \
+                    mock.patch.object(generation, "complete", return_value=response), \
+                    mock.patch.object(generation, "build") as build:
+                self.assertEqual(generation.main(), 1)
+            record = json.loads((out / "generation-record.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["status"], "API_ERROR")
+            self.assertEqual(record["failure_stage"], "provider_response")
+            self.assertIn("total_tokens is invalid", record["error"])
+            self.assertTrue((out / "qwen-new-response-00.json").is_file())
+            build.assert_not_called()
+
+    def test_nonzero_functional_evaluator_cannot_pass_with_true_oracle(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "sample"
+            argv = ["generate", "--model", "test-model", "--family", "test",
+                    "--out", str(out), "--repair-rounds", "0", "--functional"]
+            response = {"choices": [{"message": {"content": "int value;"}}]}
+            attempt = {"round": 0, "returncode": 0, "library": "libtidekv.so",
+                       "library_sha256": "a" * 64, "build_log": "build.log"}
+
+            def fake_run(command, **kwargs):
+                functional = out / "functional"
+                functional.mkdir()
+                (functional / "run-record.json").write_text(json.dumps({
+                    "l1_pass": True, "l2_pass": True, "l3_pass": True,
+                    "first_failing_invariant": None,
+                }), encoding="utf-8")
+                return SimpleNamespace(returncode=1, stdout="evaluator failed", stderr="")
+
+            with mock.patch("sys.argv", argv), \
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), \
+                    mock.patch.object(generation, "complete", return_value=response), \
+                    mock.patch.object(generation, "build", return_value=attempt), \
+                    mock.patch.object(generation.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(generation.main(), 1)
+            record = json.loads((out / "generation-record.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["status"], "HARNESS_ERROR")
+            self.assertEqual(record["functional"]["returncode"], 1)
+            self.assertEqual(record["functional"]["failure_stage"], "evaluator_nonzero")
+            self.assertIs(record["functional"]["l3_pass"], True)
+
+    def test_provider_numeric_overflow_is_rejected_with_raw_body(self):
+        payloads = (
+            b'{"choices":[{"message":{"content":"source"}}],"usage":{"total_tokens":'
+            + b"1" * 5000 + b"}}",
+            b'{"choices":[{"message":{"content":"source"}}],"usage":{"total_tokens":1e999}}',
+            b'{"choices":[{"message":{"content":"source"}}],"usage":{"total_tokens":NaN}}',
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload[:80]):
+                response = mock.MagicMock()
+                response.__enter__.return_value = response
+                response.read.return_value = payload
+                with mock.patch.object(generation.urllib.request, "urlopen", return_value=response):
+                    with self.assertRaises(ValueError) as raised:
+                        generation.request_json("https://example.invalid", {}, "test", 10)
+                self.assertEqual(raised.exception.provider_body, payload.decode("utf-8"))
+
+    def test_provider_duplicate_keys_are_rejected_with_raw_body(self):
+        payload = b'{"choices":[{"message":{"content":"source","content":"other"}}]}'
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = payload
+        with mock.patch.object(generation.urllib.request, "urlopen", return_value=response):
+            with self.assertRaisesRegex(ValueError, "duplicate provider response key") as raised:
+                generation.request_json("https://example.invalid", {}, "test", 10)
+        self.assertEqual(raised.exception.provider_body, payload.decode("utf-8"))
+
+    def test_provider_parse_error_preserves_generation_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "sample"
+            argv = ["generate", "--model", "test-model", "--family", "test",
+                    "--out", str(out), "--repair-rounds", "0"]
+            error = ValueError("provider response integer exceeds safety limit")
+            error.provider_body = '{"usage":{"total_tokens":' + "1" * 5000 + "}"
+            with mock.patch("sys.argv", argv), \
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), \
+                    mock.patch.object(generation, "complete", side_effect=error), \
+                    mock.patch.object(generation, "build") as build:
+                self.assertEqual(generation.main(), 1)
+            record = json.loads((out / "generation-record.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["status"], "API_ERROR")
+            self.assertEqual(record["failure_stage"], "generation_api")
+            self.assertEqual(record["provider_error"], error.provider_body)
+            build.assert_not_called()
+
+    def test_token_total_rejects_incomplete_and_overflowing_usage(self):
+        self.assertEqual(generation.token_total([{"total_tokens": 7}, {"total_tokens": 5}]), 12)
+        self.assertIsNone(generation.token_total([{"total_tokens": 7}, {"total_tokens": None}]))
+        self.assertIsNone(generation.token_total([{"total_tokens": 1e308}, {"total_tokens": 1e308}]))
+        self.assertIsNone(generation.token_total([]))
+
+    def test_zero_returncode_functional_evaluator_rejects_worker_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "sample"
+            argv = ["generate", "--model", "test-model", "--family", "test",
+                    "--out", str(out), "--repair-rounds", "0", "--functional"]
+            response = {"choices": [{"message": {"content": "int value;"}}]}
+            attempt = {"round": 0, "returncode": 0, "library": "libtidekv.so",
+                       "library_sha256": "a" * 64, "build_log": "build.log"}
+
+            def fake_run(command, **kwargs):
+                functional = out / "functional"
+                functional.mkdir()
+                (functional / "run-record.json").write_text(json.dumps({
+                    "l1_pass": True, "l2_pass": True, "l3_pass": True,
+                    "first_failing_invariant": None,
+                }), encoding="utf-8")
+                (functional / "verify.log").write_text(json.dumps({
+                    "event": "worker_exit", "mode": "verify", "returncode": -6,
+                }) + "\n", encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with mock.patch("sys.argv", argv), \
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), \
+                    mock.patch.object(generation, "complete", return_value=response), \
+                    mock.patch.object(generation, "build", return_value=attempt), \
+                    mock.patch.object(generation.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(generation.main(), 1)
+            record = json.loads((out / "generation-record.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["status"], "FUNCTIONAL_FAIL")
+            self.assertEqual(record["functional"]["returncode"], 0)
+            self.assertEqual(record["functional"]["failure_stage"], "worker_signal")
+
+    def test_malformed_provider_response_is_recorded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "sample"
+            argv = ["generate", "--model", "test-model", "--family", "test",
+                    "--out", str(out), "--repair-rounds", "0"]
+            response = {"choices": [{"message": {"content": 7}}]}
+            with mock.patch("sys.argv", argv), \
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), \
+                    mock.patch.object(generation, "complete", return_value=response), \
+                    mock.patch.object(generation, "build") as build:
+                self.assertEqual(generation.main(), 1)
+            record = json.loads((out / "generation-record.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["status"], "API_ERROR")
+            self.assertEqual(record["failure_stage"], "provider_response")
+            self.assertTrue((out / "qwen-new-response-00.json").is_file())
+            build.assert_not_called()
+
+    def test_build_timeout_is_recorded_as_harness_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "sample"
+            argv = ["generate", "--model", "test-model", "--family", "test",
+                    "--out", str(out), "--repair-rounds", "0"]
+            response = {"choices": [{"message": {"content": "int value;"}}]}
+            with mock.patch("sys.argv", argv), \
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), \
+                    mock.patch.object(generation, "complete", return_value=response), \
+                    mock.patch.object(generation, "build",
+                                      side_effect=generation.subprocess.TimeoutExpired("g++", 180)):
+                self.assertEqual(generation.main(), 1)
+            record = json.loads((out / "generation-record.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["status"], "HARNESS_ERROR")
+            self.assertEqual(record["failure_stage"], "build_harness")
+            self.assertEqual(record["attempts"], [])
+
+    def test_functional_timeout_is_recorded_as_harness_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "sample"
+            argv = ["generate", "--model", "test-model", "--family", "test",
+                    "--out", str(out), "--repair-rounds", "0", "--functional"]
+            response = {"choices": [{"message": {"content": "int value;"}}]}
+            attempt = {"round": 0, "returncode": 0, "library": "libtidekv.so",
+                       "library_sha256": "a" * 64, "build_log": "build.log"}
+            with mock.patch("sys.argv", argv), \
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), \
+                    mock.patch.object(generation, "complete", return_value=response), \
+                    mock.patch.object(generation, "build", return_value=attempt), \
+                    mock.patch.object(generation.subprocess, "run", side_effect=
+                                      generation.subprocess.TimeoutExpired("run.py", 180)):
+                self.assertEqual(generation.main(), 1)
+            record = json.loads((out / "generation-record.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["status"], "HARNESS_ERROR")
+            self.assertEqual(record["functional"]["failure_stage"], "evaluator_timeout")
+
+    def test_malformed_functional_record_is_a_harness_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "sample"
+            argv = ["generate", "--model", "test-model", "--family", "test",
+                    "--out", str(out), "--repair-rounds", "0", "--functional"]
+            response = {"choices": [{"message": {"content": "int value;"}}]}
+            attempt = {"round": 0, "returncode": 0, "library": "libtidekv.so",
+                       "library_sha256": "a" * 64, "build_log": "build.log"}
+
+            def fake_run(command, **kwargs):
+                functional = out / "functional"
+                functional.mkdir()
+                (functional / "run-record.json").write_text("{broken", encoding="utf-8")
+                return SimpleNamespace(returncode=1, stdout="failed", stderr="")
+
+            with mock.patch("sys.argv", argv), \
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), \
+                    mock.patch.object(generation, "complete", return_value=response), \
+                    mock.patch.object(generation, "build", return_value=attempt), \
+                    mock.patch.object(generation.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(generation.main(), 1)
+            record = json.loads((out / "generation-record.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["status"], "HARNESS_ERROR")
+            self.assertEqual(record["functional"]["failure_stage"], "functional_record")
+
+    def test_provider_resource_exhaustion_is_not_retried(self):
+        body = '{"error":{"code":"1113","message":"余额不足或无可用资源包,请充值。"}}'
+        error = urllib.error.HTTPError("https://example.invalid", 429, "rate limited", {},
+                                       io.BytesIO(body.encode("utf-8")))
+        with mock.patch.object(generation.urllib.request, "urlopen", side_effect=error) as request, \
+                mock.patch.object(generation.time, "sleep") as sleep:
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                generation.request_json("https://example.invalid", {}, "test", 10)
+        self.assertEqual(raised.exception.code, 429)
+        self.assertEqual(raised.exception.provider_body, body)
+        self.assertEqual(request.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_escaped_provider_resource_exhaustion_is_not_retried(self):
+        body = r'{"error":{"code":"1113","message":"\u4f59\u989d\u4e0d\u8db3"}}'
+        error = urllib.error.HTTPError(
+            "https://example.invalid", 429, "rate limited", {},
+            io.BytesIO(body.encode("utf-8")))
+        with mock.patch.object(generation.urllib.request, "urlopen", side_effect=error) as request, \
+                mock.patch.object(generation.time, "sleep") as sleep:
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                generation.request_json("https://example.invalid", {}, "test", 10)
+        self.assertEqual(raised.exception.code, 429)
+        self.assertEqual(raised.exception.provider_body, body)
+        self.assertEqual(request.call_count, 1)
+        sleep.assert_not_called()
 
     def test_transient_rate_limit_is_retried(self):
         error = urllib.error.HTTPError("https://example.invalid", 429, "rate limited", {},

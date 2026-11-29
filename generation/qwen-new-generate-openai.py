@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import argparse
 import datetime
+import email.utils
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -14,6 +16,41 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REPAIR_LOG_CHARS = 8000
+MAX_PROVIDER_INT_DIGITS = 1000
+
+
+def unique_provider_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate provider response key: {key}")
+        result[key] = value
+    return result
+
+
+def bounded_provider_int(text):
+    if len(text.lstrip("-")) > MAX_PROVIDER_INT_DIGITS:
+        raise ValueError("provider response integer exceeds safety limit")
+    return int(text)
+
+
+def finite_provider_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("provider response number is not finite")
+    return value
+
+
+def reject_provider_constant(text):
+    raise ValueError(f"provider response constant is not valid JSON: {text}")
+
+
+def token_total(calls):
+    values = [call.get("total_tokens") for call in calls]
+    if not values or not all(valid_token_number(value) for value in values):
+        return None
+    total = sum(values)
+    return total if valid_token_number(total) else None
 
 
 def repair_log_excerpt(text, limit=REPAIR_LOG_CHARS):
@@ -35,6 +72,52 @@ def extract_source(text):
     return fenced[-1].strip() + "\n" if fenced else text.strip() + "\n"
 
 
+def normalized_provider_error(body):
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return body.lower()
+    return json.dumps(parsed, ensure_ascii=False, sort_keys=True).lower()
+
+
+def valid_token_number(value):
+    if type(value) not in (int, float) or value < 0:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def response_details(response):
+    if not isinstance(response, dict) or not isinstance(response.get("choices"), list) or not response["choices"]:
+        raise ValueError("provider response has no choices")
+    choice = response["choices"][0]
+    if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
+        raise ValueError("provider response has no message")
+    message = choice["message"]
+    for field in ("content", "reasoning_content"):
+        if message.get(field) is not None and not isinstance(message[field], str):
+            raise ValueError(f"provider response {field} is not text")
+    usage = response.get("usage")
+    if usage is None:
+        usage = {}
+    if not isinstance(usage, dict):
+        raise ValueError("provider response usage is malformed")
+    details = usage.get("completion_tokens_details")
+    if details is None:
+        details = {}
+    if not isinstance(details, dict):
+        raise ValueError("provider response usage is malformed")
+    for source, fields in ((usage, ("prompt_tokens", "completion_tokens", "total_tokens")),
+                           (details, ("reasoning_tokens",))):
+        for field in fields:
+            value = source.get(field)
+            if value is not None and not valid_token_number(value):
+                raise ValueError(f"provider response {field} is invalid")
+    return message.get("content") or "", message.get("reasoning_content") or "", usage, details, choice
+
+
 def request_json(url, payload, api_key, timeout):
     request = urllib.request.Request(
         url, data=json.dumps(payload).encode(),
@@ -43,17 +126,36 @@ def request_json(url, payload, api_key, timeout):
     for attempt in range(5):
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.load(response)
+                data = response.read()
+                try:
+                    return json.loads(data, parse_int=bounded_provider_int,
+                                      parse_float=finite_provider_float,
+                                      parse_constant=reject_provider_constant,
+                                      object_pairs_hook=unique_provider_object)
+                except ValueError as exc:
+                    exc.provider_body = data.decode("utf-8", errors="replace")
+                    raise
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", errors="replace")
             error.provider_body = body
             error.retry_after = error.headers.get("Retry-After")
-            if error.code == 429 and "insufficient_quota" in body:
+            normalized_error = normalized_provider_error(body)
+            if error.code == 429 and any(marker in normalized_error for marker in (
+                    "insufficient_quota", "余额不足", "无可用资源包")):
                 raise
             if error.code not in (429, 500, 502, 503, 504) or attempt == 4:
                 raise
             retry_after = error.headers.get("Retry-After", "")
-            delay = min(float(retry_after), 60) if retry_after.isdigit() else 2 ** attempt
+            if retry_after.isdigit():
+                delay = min(float(retry_after), 60)
+            else:
+                try:
+                    retry_at = email.utils.parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=datetime.timezone.utc)
+                    delay = min(max(0.0, (retry_at - datetime.datetime.now(datetime.timezone.utc)).total_seconds()), 60)
+                except (TypeError, ValueError, OverflowError):
+                    delay = 2 ** attempt
             time.sleep(delay)
     raise RuntimeError("unreachable retry state")
 
@@ -91,6 +193,18 @@ def functional_failure_stage(log_text, worker_text=""):
         return "worker_signal" if int(failed.group(1)) < 0 else "functional_worker"
     if "write worker failed with" in combined or "verify worker failed with" in combined:
         return "functional_worker"
+    for line in combined.splitlines():
+        try:
+            event = json.loads(line, object_pairs_hook=unique_provider_object)
+        except json.JSONDecodeError:
+            continue
+        except ValueError as exc:
+            if "duplicate provider response key" in str(exc):
+                return "functional_worker"
+            continue
+        if (isinstance(event, dict) and event.get("event") == "worker_exit"
+                and type(event.get("returncode")) is int and event["returncode"] != 0):
+            return "worker_signal" if event["returncode"] < 0 else "functional_worker"
     return None
 
 
@@ -207,21 +321,26 @@ def main():
             record["provider_error"] = getattr(exc, "provider_body", "")
             record["retry_after"] = getattr(exc, "retry_after", None)
             break
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             record["status"] = "REPAIR_API_ERROR" if record["attempts"] else "API_ERROR"
             record["failure_stage"] = "repair_api" if record["attempts"] else "generation_api"
             record["error"] = f"{type(exc).__name__}: {exc}"
+            record["provider_error"] = getattr(exc, "provider_body", "")
             break
         response_path = out / f"qwen-new-response-{round_index:02d}.json"
-        response_path.write_text(json.dumps(response, indent=2), encoding="utf-8")
-        choice = response["choices"][0]
-        raw = choice["message"].get("content") or ""
-        usage = response.get("usage") or {}
-        reasoning_content = choice["message"].get("reasoning_content") or ""
-        token_details = usage.get("completion_tokens_details") or {}
+        response_path.write_text(json.dumps(response, indent=2, allow_nan=False), encoding="utf-8")
+        try:
+            raw, reasoning_content, usage, token_details, choice = response_details(response)
+        except ValueError as exc:
+            record["status"] = "REPAIR_API_ERROR" if record["attempts"] else "API_ERROR"
+            record["failure_stage"] = "provider_response"
+            record["error"] = f"InvalidProviderResponse: {exc}"
+            record["provider_error"] = response_path.read_text(encoding="utf-8")
+            break
         record["api_calls"].append({
             "round": round_index, "response": response_path.name,
-            "response_sha256": hashlib.sha256(json.dumps(response, sort_keys=True).encode()).hexdigest(),
+            "response_sha256": hashlib.sha256(json.dumps(response, sort_keys=True,
+                                                         allow_nan=False).encode()).hexdigest(),
             "finish_reason": choice.get("finish_reason"),
             "prompt_tokens": usage.get("prompt_tokens"),
             "completion_tokens": usage.get("completion_tokens"),
@@ -233,7 +352,13 @@ def main():
             **({"repair_log": repair_log_evidence} if repair_log_evidence else {}),
         })
         source = extract_source(raw)
-        attempt = build(source, out, Path(args.header), round_index, args.compiler)
+        try:
+            attempt = build(source, out, Path(args.header), round_index, args.compiler)
+        except subprocess.TimeoutExpired as exc:
+            record["status"] = "HARNESS_ERROR"
+            record["failure_stage"] = "build_harness"
+            record["error"] = f"BuildTimeoutError: {exc}"
+            break
         record["attempts"].append(attempt)
         if attempt["returncode"] == 0:
             record["status"] = "BUILD_PASS"
@@ -264,7 +389,7 @@ def main():
              "Return the complete source only. Compiler output:\n" + excerpt},
         ]
     record["repair_rounds"] = max(0, len(record["attempts"]) - 1)
-    record["total_tokens"] = sum(call["total_tokens"] or 0 for call in record["api_calls"])
+    record["total_tokens"] = token_total(record["api_calls"])
     if record["status"] == "BUILD_PASS" and args.functional:
         suffix = ".dll" if os.name == "nt" else ".so"
         command = [sys.executable, str(ROOT / "harness" / "run.py"),
@@ -278,26 +403,57 @@ def main():
             command += ["--seed", str(record["seed"])]
         if record["temperature"] is not None:
             command += ["--temperature", str(record["temperature"])]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=180)
-        log_text = result.stdout + result.stderr
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=180)
+            log_text = result.stdout + result.stderr
+        except subprocess.TimeoutExpired as exc:
+            log_text = "functional evaluator timeout\n" + "\n".join(
+                (value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or "")
+                for value in (exc.stdout, exc.stderr))
+            (out / "qwen-new-functional.log").write_text(log_text, encoding="utf-8")
+            record["status"] = "HARNESS_ERROR"
+            record["functional"] = {"command": command, "returncode": None,
+                                    "failure_stage": "evaluator_timeout", "error": f"TimeoutError: {exc}"}
+            (out / "generation-record.json").write_text(json.dumps(record, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
+            print(json.dumps(record, indent=2, sort_keys=True, allow_nan=False))
+            return 1
         (out / "qwen-new-functional.log").write_text(log_text, encoding="utf-8")
         record["functional"] = {"command": command, "returncode": result.returncode}
         record_path = out / "functional" / "run-record.json"
+        worker_text = ""
+        for worker_name in ("write.log", "verify.log"):
+            worker_log = out / "functional" / worker_name
+            if worker_log.is_file():
+                worker_text += worker_log.read_text(encoding="utf-8", errors="replace") + "\n"
         if record_path.is_file():
-            functional = json.loads(record_path.read_text(encoding="utf-8"))
-            record["functional"].update({key: functional[key] for key in
-                                         ("l1_pass", "l2_pass", "l3_pass", "first_failing_invariant")})
-            record["status"] = "FUNCTIONAL_PASS" if functional["l1_pass"] and functional["l2_pass"] and functional["l3_pass"] else "FUNCTIONAL_FAIL"
+            try:
+                functional = json.loads(record_path.read_text(encoding="utf-8"))
+                if not isinstance(functional, dict):
+                    raise ValueError("functional record is not an object")
+                record["functional"].update({key: functional[key] for key in
+                                             ("l1_pass", "l2_pass", "l3_pass", "first_failing_invariant")})
+                if any(type(functional[key]) is not bool for key in ("l1_pass", "l2_pass", "l3_pass")):
+                    raise ValueError("functional oracle outcomes are not booleans")
+                failure_stage = functional_failure_stage(log_text, worker_text)
+                if result.returncode == 0 and not failure_stage:
+                    record["status"] = "FUNCTIONAL_PASS" if functional["l1_pass"] and functional["l2_pass"] and functional["l3_pass"] else "FUNCTIONAL_FAIL"
+                else:
+                    record["status"] = "FUNCTIONAL_FAIL" if failure_stage else "HARNESS_ERROR"
+                    if failure_stage or result.returncode != 0:
+                        record["functional"]["failure_stage"] = failure_stage or "evaluator_nonzero"
+            except (OSError, ValueError, KeyError) as exc:
+                record["status"] = "HARNESS_ERROR"
+                record["functional"]["failure_stage"] = "functional_record"
+                record["functional"]["error"] = f"InvalidFunctionalRecord: {exc}"
         else:
-            worker_log = out / "functional" / "write.log"
-            worker_text = (worker_log.read_text(encoding="utf-8", errors="replace")
-                           if worker_log.is_file() else "")
             failure_stage = functional_failure_stage(log_text, worker_text)
             record["status"] = "FUNCTIONAL_FAIL" if failure_stage else "HARNESS_ERROR"
             if failure_stage:
                 record["functional"]["failure_stage"] = failure_stage
-    (out / "generation-record.json").write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
-    print(json.dumps(record, indent=2, sort_keys=True))
+            elif result.returncode != 0:
+                record["functional"]["failure_stage"] = "evaluator_nonzero"
+    (out / "generation-record.json").write_text(json.dumps(record, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
+    print(json.dumps(record, indent=2, sort_keys=True, allow_nan=False))
     return 0 if record["status"] in ("BUILD_PASS", "FUNCTIONAL_PASS") else 1
 
 
