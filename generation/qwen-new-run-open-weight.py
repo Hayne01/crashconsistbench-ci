@@ -65,6 +65,59 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def outer_timeout_seconds(repair_rounds, generation_timeout):
+    return (repair_rounds + 1) * generation_timeout + 1200
+
+
+def existing_sample(output, model, spec, seed):
+    sample = output / Path(spec).stem / f"seed-{seed}"
+    record_path = sample / "generation-record.json"
+    if not record_path.is_file():
+        return None
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    expected = {
+        "model": model["served_name"],
+        "model_version": model["revision"],
+        "requested_seed": seed,
+        "spec_sha256": sha256(ROOT / "spec" / spec),
+    }
+    mismatches = [key for key, value in expected.items() if record.get(key) != value]
+    if mismatches:
+        raise RuntimeError(f"refusing to resume mismatched sample {record_path}: {mismatches}")
+    return {"spec": spec, "seed": seed, "command": [], "returncode": None,
+            "status": record["status"], "record": str(record_path), "skipped": True}
+
+
+def evaluation_error_sample(output, model, spec, seed, base_url, error, timeout,
+                            stdout="", stderr="", failure_stage="outer_generation_timeout"):
+    sample = output / Path(spec).stem / f"seed-{seed}"
+    sample.mkdir(parents=True, exist_ok=True)
+    record_path = sample / "generation-record.json"
+    if record_path.is_file():
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    else:
+        record = {
+            "schema_version": 1, "model": model["served_name"],
+            "family": model["family"], "provider": "openai-compatible",
+            "base_url": base_url, "api_key_env": "OPENAI_API_KEY",
+            "model_version": model["revision"], "requested_seed": seed,
+            "seed": seed, "seed_applied": True, "spec_sha256": sha256(ROOT / "spec" / spec),
+            "status": "EVALUATION_ERROR", "failure_stage": failure_stage,
+            "error": f"{type(error).__name__}: {error}",
+            "outer_timeout_seconds": timeout,
+            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    log_path = sample / "qwen-new-generator.stdout.log"
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", errors="replace")
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    log_path.write_text((stdout or "") + (stderr or ""), encoding="utf-8")
+    return {"spec": spec, "seed": seed, "command": [], "returncode": None,
+            "status": record["status"], "record": str(record_path)}
+
+
 def resolve_model(key, cache):
     from huggingface_hub import HfApi, hf_hub_download
 
@@ -108,24 +161,34 @@ def run_sample(process, args, model, spec, seed, output):
     if process.poll() is not None:
         raise RuntimeError(f"llama-server exited with {process.returncode}")
     sample = output / Path(spec).stem / f"seed-{seed}"
+    sample.mkdir(parents=True, exist_ok=True)
+    base_url = f"http://127.0.0.1:{args.port}/v1"
     command = [
         sys.executable, str(GENERATOR), "--model", model["served_name"],
         "--model-version", model["revision"], "--family", model["family"],
         "--spec", str(ROOT / "spec" / spec),
         "--seed", str(seed), "--repair-rounds", str(args.repair_rounds),
         "--max-tokens", str(args.max_tokens), "--out", str(sample),
-        "--base-url", f"http://127.0.0.1:{args.port}/v1", "--functional",
+        "--base-url", base_url, "--functional",
         "--timeout", str(args.generation_timeout),
     ]
     env = os.environ.copy()
     env["OPENAI_API_KEY"] = "local-open-weight-no-secret"
-    completed = subprocess.run(command, capture_output=True, text=True,
-                               timeout=args.generation_timeout + 300, env=env)
+    timeout = outer_timeout_seconds(args.repair_rounds, args.generation_timeout)
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True,
+                                   timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as exc:
+        return evaluation_error_sample(output, model, spec, seed, base_url, exc, timeout,
+                                       exc.stdout, exc.stderr)
     (sample / "qwen-new-generator.stdout.log").write_text(
         completed.stdout + completed.stderr, encoding="utf-8")
     record_path = sample / "generation-record.json"
     if not record_path.is_file():
-        raise RuntimeError(f"generator produced no record: rc={completed.returncode}")
+        error = RuntimeError(f"generator produced no record: rc={completed.returncode}")
+        return evaluation_error_sample(output, model, spec, seed, base_url, error, timeout,
+                                       completed.stdout, completed.stderr,
+                                       failure_stage="generator_process")
     record = json.loads(record_path.read_text(encoding="utf-8"))
     return {"spec": spec, "seed": seed, "command": command,
             "returncode": completed.returncode, "status": record["status"],
@@ -140,6 +203,8 @@ def main():
     parser.add_argument("--cache", type=Path, default=ROOT / "generation" / "runs" / ".models")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--resume", action="store_true",
+                        help="skip samples with an existing matching generation record")
     parser.add_argument("--spec", choices=SPECS)
     parser.add_argument("--repair-rounds", type=int, default=2)
     parser.add_argument("--max-tokens", type=int, default=8192)
@@ -174,16 +239,20 @@ def main():
         "context_size": args.context_size,
         "effective_max_tokens": min(args.max_tokens, args.context_size),
         "generation_timeout_seconds": args.generation_timeout,
+        "outer_timeout_seconds": outer_timeout_seconds(args.repair_rounds, args.generation_timeout),
+        "resume": args.resume,
         "seed_shard": args.seed_shard,
         "seeds_per_shard": SEEDS_PER_SHARD,
     }
-    with server_log.open("w", encoding="utf-8") as log:
+    with server_log.open("a" if args.resume else "w", encoding="utf-8") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
             wait_until_ready(process, args.port)
             jobs = generation_jobs(args.spec, args.probe, args.seed_shard)
             for spec, seed in jobs:
-                sample = run_sample(process, args, model, spec, seed, args.out)
+                sample = existing_sample(args.out, model, spec, seed) if args.resume else None
+                if sample is None:
+                    sample = run_sample(process, args, model, spec, seed, args.out)
                 record["samples"].append(sample)
                 print(json.dumps(sample, sort_keys=True), flush=True)
             record["status"] = "GENERATION_RECORDED"
