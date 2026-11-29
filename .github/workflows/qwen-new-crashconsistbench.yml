@@ -30,6 +30,8 @@ jobs:
           python3 -m unittest discover -s analysis -p 'test_*.py' -v 2>&1 | tee runs/qwen-new-ci/analysis-tests.log
           python3 analysis/qwen-new-test-mechanism-stats.py -v 2>&1 | tee runs/qwen-new-ci/mechanism-stats-tests.log
           python3 formal/qwen-new-test-persistence-model.py -v 2>&1 | tee runs/qwen-new-ci/formal-tests.log
+          python3 -m unittest -v calibration/qwen-new-test-*.py 2>&1 | tee runs/qwen-new-ci/calibration-tests.log
+          python3 -m unittest -v generation/qwen-new-test-*.py 2>&1 | tee runs/qwen-new-ci/generation-tests.log
       - name: Reference recovery smoke
         run: |
           set -o pipefail
