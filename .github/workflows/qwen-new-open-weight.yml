@@ -1,0 +1,97 @@
+name: qwen-new-open-weight
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Pinned open-weight model
+        type: choice
+        options: [qwen2.5-coder-1.5b, deepseek-coder-1.3b, qwen2.5-coder-7b, deepseek-coder-6.7b]
+        default: qwen2.5-coder-1.5b
+      probe:
+        description: Run one diagnostic sample instead of the full cohort
+        type: boolean
+        default: true
+      repair_rounds:
+        description: Maximum compiler-repair rounds per sample
+        type: number
+        default: 2
+      max_tokens:
+        description: Maximum generated tokens per request
+        type: number
+        default: 8192
+      context_size:
+        description: llama.cpp context size; keep within runner memory
+        type: number
+        default: 8192
+      generation_timeout:
+        description: Per-sample generation and repair timeout in seconds
+        type: number
+        default: 2400
+      spec:
+        description: Specification shard; use all only for small cohorts
+        type: choice
+        options:
+          - all
+          - B-complete.md
+          - qwen-new-spec-pseudocode.md
+          - qwen-new-spec-formal.md
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        spec: ${{ fromJSON(inputs.probe && '["B-complete.md"]' || inputs.spec != 'all' && format('["{0}"]', inputs.spec) || '["B-complete.md","qwen-new-spec-pseudocode.md","qwen-new-spec-formal.md"]') }}
+        seed_shard: ${{ inputs.probe && fromJSON('[0]') || fromJSON('[0,1]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned llama.cpp runtime
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/llama-b10068-bin-ubuntu-x64.tar.gz"
+          curl -fL --retry 3 --retry-delay 2 \
+            https://github.com/ggml-org/llama.cpp/releases/download/b10068/llama-b10068-bin-ubuntu-x64.tar.gz \
+            -o "$archive"
+          echo "6bf3d20de562e4df230f1a7c54fb7a06a80c7ff40f5311c953e8255744be4eb2  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/qwen-new-llama"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/qwen-new-llama"
+          server=$(find "$RUNNER_TEMP/qwen-new-llama" -type f -name llama-server -print -quit)
+          test -n "$server"
+          echo "QWEN_NEW_LLAMA_SERVER=$server" >> "$GITHUB_ENV"
+      - name: Install model hub client
+        run: python3 -m pip install --user 'huggingface_hub>=0.30,<1'
+      - name: Generate, repair, and run functional control
+        env:
+          MODEL: ${{ inputs.model }}
+          PROBE: ${{ inputs.probe }}
+          REPAIR_ROUNDS: ${{ inputs.repair_rounds }}
+          MAX_TOKENS: ${{ inputs.max_tokens }}
+          CONTEXT_SIZE: ${{ inputs.context_size }}
+          GENERATION_TIMEOUT: ${{ inputs.generation_timeout }}
+          SEED_SHARD: ${{ matrix.seed_shard }}
+          SPEC: ${{ matrix.spec }}
+        run: |
+          extra=()
+          if [ "$PROBE" = "true" ]; then extra+=(--probe); fi
+          if [ "$SPEC" != "all" ]; then extra+=(--spec "$SPEC"); fi
+          python3 generation/qwen-new-run-open-weight.py \
+            --model "$MODEL" --server "$QWEN_NEW_LLAMA_SERVER" \
+            --out "generation/runs/open-weight/$MODEL" \
+            --repair-rounds "$REPAIR_ROUNDS" --max-tokens "$MAX_TOKENS" \
+            --context-size "$CONTEXT_SIZE" --generation-timeout "$GENERATION_TIMEOUT" \
+            --seed-shard "$SEED_SHARD" "${extra[@]}"
+      - name: Upload raw open-weight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.probe && format('qwen-new-open-weight-{0}-{1}', inputs.model, matrix.spec) || format('qwen-new-open-weight-{0}-{1}-shard-{2}', inputs.model, matrix.spec, matrix.seed_shard) }}
+          path: generation/runs/open-weight/
+          if-no-files-found: warn

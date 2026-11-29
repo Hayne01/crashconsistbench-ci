@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CrashConsistBench run record",
+  "type": "object",
+  "required": [
+    "run_id", "timestamp_utc", "spec_sha256", "implementation_sha256",
+    "harness_sha256", "workload_sha256", "model", "model_version", "prompt_sha256",
+    "seed", "temperature", "workload_seed", "fault_id", "fault_class", "mutation",
+    "kernel", "filesystem", "mount_options", "compiler", "optimization",
+    "verify_returncode", "l1_pass", "l2_pass", "l3_pass", "first_failing_invariant",
+    "oracle_details", "acknowledged_write_digest", "observed_map_digest", "raw_logs"
+  ],
+  "properties": {
+    "run_id": {"type": "string"},
+    "timestamp_utc": {"type": "string"},
+    "spec_sha256": {"type": "string"},
+    "implementation_sha256": {"type": "string"},
+    "harness_sha256": {"type": "string"},
+    "workload_sha256": {"type": "string"},
+    "model": {"type": "string"},
+    "model_version": {"type": "string"},
+    "prompt_sha256": {"type": "string"},
+    "seed": {"type": ["integer", "null"]},
+    "temperature": {"type": ["number", "null"]},
+    "workload_seed": {"type": "integer"},
+    "fault_id": {"type": "string"},
+    "fault_components": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "fault_classes": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "fault_class": {"type": "string", "enum": ["functional", "data", "metadata", "ordering", "multiple"]},
+    "mutation": {"type": "object"},
+    "record_schema_version": {"type": "integer", "minimum": 1},
+    "crash_image": {
+      "type": "object",
+      "required": ["directory", "manifest", "sha256", "file_count"],
+      "properties": {
+        "directory": {"type": "string"},
+        "manifest": {"type": "string"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "file_count": {"type": "integer", "minimum": 0}
+      }
+    },
+    "kernel": {"type": "string"},
+    "filesystem": {"type": "string"},
+    "mount_options": {"type": "string"},
+    "compiler": {"type": "string"},
+    "optimization": {"type": "string"},
+    "verify_returncode": {"type": "integer"},
+    "l1_pass": {"type": "boolean"},
+    "l2_pass": {"type": "boolean"},
+    "l3_pass": {"type": "boolean"},
+    "first_failing_invariant": {"type": ["string", "null"]},
+    "oracle_details": {"type": "object"},
+    "note": {"type": ["string", "null"]},
+    "acknowledged_write_digest": {"type": "string"},
+    "observed_map_digest": {"type": "string"},
+    "raw_logs": {"type": "array", "items": {"type": "string"}}
+  }
+}

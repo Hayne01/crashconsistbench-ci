@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "qwen-new-cohort-manifest.schema.json",
+  "title": "Qwen-new mechanism-study cohort manifest",
+  "description": "Structural schema. qwen-new-mechanism-stats.py additionally validates 4-6 configurations, at least two families, exact N/P/F by seed 11/29/47/83/131/179/227/281/337/389 cross-product, duplicate units, and metadata consistency.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "study_id", "status", "protocol_path", "protocol_sha256",
+    "generation_design", "models", "implementations", "notice"
+  ],
+  "properties": {
+    "schema_version": {"const": "qwen-new-cohort-manifest-v1"},
+    "study_id": {"type": "string", "minLength": 1},
+    "status": {"enum": ["design_not_executed", "executed", "analysis_ready"]},
+    "protocol_path": {"type": "string", "minLength": 1},
+    "protocol_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "generation_design": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "n_model_configurations", "n_families", "specs", "generation_seeds",
+        "build_attempts_per_seed", "technical_crash_repeats_per_cell"
+      ],
+      "properties": {
+        "n_model_configurations": {"type": "integer", "minimum": 4, "maximum": 6},
+        "n_families": {"type": "integer", "minimum": 2},
+        "specs": {"type": "array", "items": {"enum": ["N", "P", "F"]}, "minItems": 3, "maxItems": 3, "uniqueItems": true},
+        "generation_seeds": {"type": "array", "items": {"enum": [11, 29, 47, 83, 131, 179, 227, 281, 337, 389]}, "minItems": 10, "maxItems": 10, "uniqueItems": true},
+        "build_attempts_per_seed": {"const": 1},
+        "technical_crash_repeats_per_cell": {"const": 5}
+      }
+    },
+    "models": {
+      "type": "array", "minItems": 4, "maxItems": 6,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["model", "family", "provider", "provider_revision", "decoding"],
+        "properties": {
+          "model": {"type": "string", "minLength": 1},
+          "family": {"type": "string", "minLength": 1},
+          "provider": {"type": "string", "minLength": 1},
+          "provider_revision": {"type": ["string", "null"], "minLength": 1},
+          "decoding": {"$ref": "#/$defs/decoding"}
+        }
+      }
+    },
+    "implementations": {
+      "type": "array", "minItems": 20, "maxItems": 180,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": [
+          "implementation_id", "family", "model", "spec", "seed", "status",
+          "generation_record_path", "implementation_sha256", "binary_sha256"
+        ],
+        "properties": {
+          "implementation_id": {"type": "string", "minLength": 1},
+          "family": {"type": "string", "minLength": 1},
+          "model": {"type": "string", "minLength": 1},
+          "spec": {"enum": ["N", "P", "F"]},
+          "seed": {"enum": [11, 29, 47, 83, 131, 179, 227, 281, 337, 389]},
+          "status": {"enum": ["design_not_executed", "generated", "build_failed", "build_succeeded"]},
+          "generation_record_path": {"type": ["string", "null"], "minLength": 1},
+          "implementation_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "binary_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    },
+    "notice": {"type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "decoding": {
+      "type": "object",
+      "required": ["temperature", "max_output_tokens"],
+      "properties": {
+        "temperature": {"type": "number"},
+        "max_output_tokens": {"type": "integer", "minimum": 1, "maximum": 32768},
+        "other_parameters": {"type": ["object", "null"]},
+        "status": {"enum": ["planned_not_executed", "executed"]}
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "design_not_executed"}}},
+      "then": {
+        "properties": {
+          "models": {"items": {"properties": {
+            "provider_revision": {"const": null},
+            "decoding": {"properties": {
+              "status": {"const": "planned_not_executed"},
+              "other_parameters": {"const": null}
+            }}
+          }}},
+          "implementations": {"items": {"properties": {"status": {"const": "design_not_executed"}}}}
+        }
+      },
+      "else": {
+        "properties": {
+          "models": {"items": {"properties": {
+            "provider_revision": {"type": "string", "minLength": 1},
+            "decoding": {"properties": {
+              "status": {"const": "executed"},
+              "other_parameters": {"type": "object"}
+            }}
+          }}},
+          "implementations": {"items": {"properties": {"status": {"enum": ["generated", "build_failed", "build_succeeded"]}}}}
+        }
+      }
+    }
+  ]
+}

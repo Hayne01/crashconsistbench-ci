@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/qwen-new-fuzz-report.schema.json",
+  "title": "qwen-new TideKV fuzz execution report",
+  "type": "object",
+  "required": [
+    "schema", "status", "started_at_utc", "finished_at_utc", "rng_seed",
+    "deterministic_mutations", "config", "environment", "summary", "coverage",
+    "corpus", "crashes", "runs", "scope", "limitations"
+  ],
+  "properties": {
+    "schema": {"const": "qwen-new-fuzz-report/v1"},
+    "status": {"const": "completed"},
+    "started_at_utc": {"type": "string"},
+    "finished_at_utc": {"type": "string"},
+    "elapsed_seconds": {"type": "number", "minimum": 0},
+    "rng_seed": {"type": "integer"},
+    "deterministic_mutations": {"const": true},
+    "config": {
+      "type": "object",
+      "required": ["iterations", "timeout_seconds_per_execution", "max_input_bytes", "corpus_limit", "driver", "library"],
+      "properties": {
+        "iterations": {"type": "integer", "minimum": 1},
+        "timeout_seconds_per_execution": {"type": "number", "exclusiveMinimum": 0},
+        "max_input_bytes": {"type": "integer", "minimum": 1},
+        "corpus_limit": {"type": "integer", "minimum": 1},
+        "driver": {"type": "string"},
+        "library": {"type": "string"}
+      }
+    },
+    "environment": {"type": "object"},
+    "summary": {
+      "type": "object",
+      "required": ["total", "classifications", "first_failure_invariants", "corpus_size", "crashing_inputs", "controlled_abrupt_exit_recoveries", "out_of_process_recoveries"],
+      "properties": {
+        "total": {"type": "integer", "minimum": 0},
+        "classifications": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+        "first_failure_invariants": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+        "corpus_size": {"type": "integer", "minimum": 0},
+        "crashing_inputs": {"type": "integer", "minimum": 0},
+        "controlled_abrupt_exit_recoveries": {"type": "integer", "minimum": 0},
+        "out_of_process_recoveries": {"type": "integer", "minimum": 0}
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "required": ["status", "instrumentation_requested", "guidance", "unique_edges", "edge_kinds"],
+      "properties": {
+        "status": {"enum": ["available", "partial", "unavailable", "disabled"]},
+        "instrumentation_requested": {"type": "boolean"},
+        "guidance": {"type": "string"},
+        "unique_edges": {"type": "integer", "minimum": 0},
+        "edge_kinds": {"type": "object"},
+        "diagnostics": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "corpus": {"type": "array", "items": {"type": "object"}},
+    "crashes": {"type": "array", "items": {"type": "object"}},
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "iteration", "input", "input_sha256", "classification", "first_failure_invariant",
+          "writer_mode", "controlled_abrupt_exit", "writer_returncode", "writer_timed_out",
+          "writer_elapsed_seconds", "elapsed_seconds", "out_of_process_recovery", "persistence_proof", "coverage"
+        ],
+        "properties": {
+          "iteration": {"type": "integer", "minimum": 1},
+          "input": {"type": "string"},
+          "input_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "classification": {"enum": ["pass", "oracle_mismatch", "nonzero_exit", "crash", "timeout"]},
+          "first_failure_invariant": {"type": ["string", "null"]},
+          "writer_mode": {"enum": ["execute", "crash"]},
+          "controlled_abrupt_exit": {"type": "boolean"},
+          "writer_returncode": {"type": ["integer", "null"]},
+          "writer_timed_out": {"type": "boolean"},
+          "writer_elapsed_seconds": {"type": "number", "minimum": 0},
+          "elapsed_seconds": {"type": "number", "minimum": 0},
+          "out_of_process_recovery": {"type": "boolean"},
+          "persistence_proof": {"const": false},
+          "coverage": {
+            "type": "object",
+            "required": ["status", "edge_count", "new_edge_count", "new_edges", "diagnostics"],
+            "properties": {
+              "status": {"enum": ["available", "partial", "unavailable", "disabled"]},
+              "edge_count": {"type": "integer", "minimum": 0},
+              "new_edge_count": {"type": "integer", "minimum": 0},
+              "new_edges": {"type": "array", "items": {"type": "string"}},
+              "diagnostics": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "required": ["in_process_iteration_is_crash_test", "power_loss_simulation", "persistence_proof", "not_a_persistence_proof"],
+      "properties": {
+        "in_process_iteration_is_crash_test": {"const": false},
+        "power_loss_simulation": {"const": false},
+        "persistence_proof": {"const": false},
+        "not_a_persistence_proof": {"const": true}
+      }
+    },
+    "limitations": {"type": "array", "items": {"type": "string"}}
+  }
+}

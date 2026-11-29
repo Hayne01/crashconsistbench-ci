@@ -1,0 +1,110 @@
+name: qwen-new-crashconsistbench
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install locked distribution packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ gcc libsqlite3-dev python3-jsonschema xfsprogs e2fsprogs util-linux
+      - name: Build reference and syscall shim
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -fvisibility=hidden -shared -fPIC harness/reference_tidekv.cpp -o harness/libtidekv.so
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared harness/fault_shim.c -o harness/fault_shim.so -ldl -pthread
+      - name: Unit and model tests
+        run: |
+          set -o pipefail
+          mkdir -p runs/qwen-new-ci
+          python3 -m unittest discover -s harness -p 'test_*.py' -v 2>&1 | tee runs/qwen-new-ci/harness-tests.log
+          python3 -m unittest discover -s analysis -p 'test_*.py' -v 2>&1 | tee runs/qwen-new-ci/analysis-tests.log
+          python3 analysis/qwen-new-test-mechanism-stats.py -v 2>&1 | tee runs/qwen-new-ci/mechanism-stats-tests.log
+          python3 formal/qwen-new-test-persistence-model.py -v 2>&1 | tee runs/qwen-new-ci/formal-tests.log
+      - name: Reference recovery smoke
+        run: |
+          set -o pipefail
+          python3 harness/smoke_reference.py --lib harness/libtidekv.so 2>&1 | tee runs/qwen-new-ci/reference-smoke.log
+      - name: Coverage-guided fuzzing control
+        run: |
+          set -o pipefail
+          python3 fuzzing/qwen-new-build-instrumented.py 2>&1 | tee runs/qwen-new-ci/fuzz-build.log
+          python3 fuzzing/qwen-new-fuzz-driver-test.py 2>&1 | tee runs/qwen-new-ci/fuzz-driver-tests.log
+          python3 fuzzing/qwen-new-coverage-fuzzer.py --lib fuzzing/qwen-new-build/qwen-new-libtidekv-cov.so --build-json fuzzing/qwen-new-build/qwen-new-build.json --iterations 20 --crash-every 5 --seed 20261128 --output runs/qwen-new-ci/fuzz-result.json --run-dir runs/qwen-new-ci/fuzz-run 2>&1 | tee runs/qwen-new-ci/fuzz-run.log
+      - name: Reference frozen-image harness control
+        run: |
+          fs=$(stat -f -c %T runs/qwen-new-ci)
+          mount=$(findmnt -T runs/qwen-new-ci -n -o SOURCE,FSTYPE,OPTIONS)
+          python3 harness/run.py --lib harness/libtidekv.so --workload harness/workload.smoke.json --fault FUNCTIONAL --filesystem "$fs" --mount-options "$mount" --compiler g++ --optimization O2 --out runs/qwen-new-ci/reference-functional > runs/qwen-new-ci/reference-functional.stdout.json
+      - name: Shim errno and resource controls
+        run: |
+          set -o pipefail
+          python3 harness/qwen-new-shim-smoke.py --output runs/qwen-new-ci/shim-smoke.json 2>&1 | tee runs/qwen-new-ci/shim-smoke.log
+      - name: Seeded-defect calibration
+        run: |
+          set +e
+          python3 calibration/qwen-new-seeded-defects.py --output runs/qwen-new-ci/seeded-defects.json > runs/qwen-new-ci/seeded-defects.log 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 0 -o "$rc" -eq 2
+          python3 analysis/validate_runs.py --runs runs/qwen-new-ci --seeded-defects runs/qwen-new-ci/seeded-defects.json --allow-pending
+      - name: SQLite real-system control
+        timeout-minutes: 3
+        run: |
+          set -o pipefail
+          python3 harness/qwen-new-sqlite-build.py 2>&1 | tee runs/qwen-new-ci/sqlite-build.log
+          python3 harness/qwen-new-sqlite-smoke.py 2>&1 | tee runs/qwen-new-ci/sqlite-smoke.log
+      - name: Capture environment
+        run: |
+          python3 environment/qwen-new-capture-environment.py --path workspace="$PWD" --path tmpfs=/dev/shm --output runs/qwen-new-ci/environment.json
+          dpkg-query -W -f='${Package}\t${Version}\n' > runs/qwen-new-ci/packages.tsv
+      - name: Workspace and tmpfs process-crash matrix
+        run: |
+          python3 environment/qwen-new-filesystem-matrix.py --target workspace="$PWD/runs/qwen-new-ci" --target tmpfs=/dev/shm --repeats 5 --output runs/qwen-new-ci/filesystem-matrix.json
+      - name: ext4 and XFS process-crash matrix
+        run: |
+          set -euo pipefail
+          cleanup() {
+            umount "$RUNNER_TEMP/qwen-new-ccb-ext4" "$RUNNER_TEMP/qwen-new-ccb-xfs" 2>/dev/null || true
+            rm -f "$RUNNER_TEMP/qwen-new-ccb-ext4.img" "$RUNNER_TEMP/qwen-new-ccb-xfs.img"
+          }
+          trap cleanup EXIT
+          for filesystem in ext4 xfs; do
+            mountpoint="$RUNNER_TEMP/qwen-new-ccb-${filesystem}"
+            image="$RUNNER_TEMP/qwen-new-ccb-${filesystem}.img"
+            mkdir -p "$mountpoint"
+            truncate -s 512M "$image"
+            if [ "$filesystem" = ext4 ]; then
+              sudo mkfs.ext4 -F -q "$image"
+            else
+              sudo mkfs.xfs -f -q "$image"
+            fi
+            sudo mount -o loop "$image" "$mountpoint"
+            sudo chmod 777 "$mountpoint"
+            python3 environment/qwen-new-capture-environment.py --path "$filesystem=$mountpoint" --output "runs/qwen-new-ci/environment-${filesystem}.json"
+            python3 environment/qwen-new-filesystem-matrix.py --target "$filesystem=$mountpoint" --repeats 5 --output "runs/qwen-new-ci/filesystem-matrix-${filesystem}.json"
+          done
+      - name: Validate newly generated evidence
+        run: |
+          python3 analysis/validate_runs.py --runs runs/qwen-new-ci --allow-pending
+          python3 analysis/validate_runs.py --runs runs/qwen-new-ci/qwen-new-filesystem-matrix-runs --allow-pending
+      - name: Upload raw evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen-new-crashconsistbench-evidence
+          path: |
+            runs/qwen-new-ci/
+            runs/qwen-new-filesystem-matrix-runs/
+            harness/qwen-new-sqlite-build.json
+            fuzzing/qwen-new-build/qwen-new-build.json
+          if-no-files-found: warn

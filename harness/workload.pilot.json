@@ -1,0 +1,14 @@
+{
+  "ops": [
+    {"op": "put", "key": "YQ==", "value": "MQ==", "sync": 1},
+    {"op": "put", "key": "Yg==", "value": "Mg==", "sync": 1},
+    {"op": "put", "key": "Yw==", "value": "Mw==", "sync": 1},
+    {"op": "get", "key": "YQ=="},
+    {"op": "put", "key": "YQ==", "value": "NA==", "sync": 1},
+    {"op": "delete", "key": "Yg==", "sync": 1},
+    {"op": "scan", "lower": "YQ==", "upper": "ZA=="},
+    {"op": "flush"},
+    {"op": "get", "key": "Yw=="},
+    {"op": "scan", "lower": "", "upper": ""}
+  ]
+}

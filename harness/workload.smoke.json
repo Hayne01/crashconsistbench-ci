@@ -1,0 +1,10 @@
+{
+  "ops": [
+    {"op": "put", "key": "YWxwaGE=", "value": "MQ==", "sync": 1},
+    {"op": "put", "key": "YmV0YQ==", "value": "Mg==", "sync": 1},
+    {"op": "get", "key": "YWxwaGE="},
+    {"op": "delete", "key": "YmV0YQ==", "sync": 1},
+    {"op": "get", "key": "YmV0YQ=="},
+    {"op": "get", "key": "YWxwaGE="}
+  ]
+}

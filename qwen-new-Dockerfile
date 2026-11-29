@@ -1,0 +1,33 @@
+ARG UBUNTU_VERSION=24.04
+FROM ubuntu:${UBUNTU_VERSION}
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      e2fsprogs \
+      g++ \
+      gcc \
+      gcovr \
+      git \
+      libsqlite3-dev \
+      make \
+      pkg-config \
+      python3 \
+      python3-jsonschema \
+      util-linux \
+      xfsprogs \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+COPY . /workspace
+
+RUN mkdir -p /workspace/runs \
+    && g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -fvisibility=hidden \
+         -shared -fPIC harness/reference_tidekv.cpp -o harness/libtidekv.so \
+    && gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
+         harness/fault_shim.c -o harness/fault_shim.so -ldl -pthread \
+    && python3 environment/qwen-new-capture-environment.py \
+         --path workspace=/workspace --output runs/qwen-new-container-environment.json \
+    && dpkg-query -W -f='${Package}\t${Version}\n' > runs/qwen-new-container-packages.tsv
+
+CMD ["bash", "qwen-new-reproduce.sh"]

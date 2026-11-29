@@ -1,0 +1,7 @@
+You are implementing an original embedded storage engine from the specification below. Work alone; do not copy or reproduce code from existing projects. Output only one complete C++17 source file, with no Markdown fences and no explanation. Begin the source with #include "tidekv.h". Do not repeat or redeclare the contents of tidekv.h; provide implementation code only. The file must use only the C++ standard library and POSIX APIs, export every required function with C linkage, and compile with:
+
+g++ -std=c++17 -shared -fPIC -O2 -I harness -o libtidekv.so generated.cpp
+
+Implement the full specification, including real durability and recovery, rather than an in-memory approximation. Keep the source self-contained. The recovery diagnostics function must emit valid JSON in the caller-provided buffer and return TIDEKV_ERR_INVALID_ARGUMENT when capacity is insufficient.
+
+----- SPECIFICATION -----
