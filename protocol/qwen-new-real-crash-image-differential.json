@@ -14,6 +14,16 @@
     "pull_request": "https://github.com/etcd-io/etcd/pull/6381",
     "pre_fix": "c449da6ff9cb64d7f980e6f5deed4f6f82b70e39",
     "fix": "bd7107bd4bf26219ba9852aa6c4c817ccde0191c",
+    "source_archives": {
+      "pre_fix": {
+        "url": "https://codeload.github.com/etcd-io/etcd/tar.gz/c449da6ff9cb64d7f980e6f5deed4f6f82b70e39",
+        "sha256": "1e1680c234bee449ed9343371a8d4f95d0fd478005e490fbb117deb1c86851e4"
+      },
+      "fix": {
+        "url": "https://codeload.github.com/etcd-io/etcd/tar.gz/bd7107bd4bf26219ba9852aa6c4c817ccde0191c",
+        "sha256": "248002ac0ecc61ea6e281dac27729409238ebffe1e85fa3449037aed1e62ca5e"
+      }
+    },
     "source_archive_sha256": {
       "pre_fix": "1e1680c234bee449ed9343371a8d4f95d0fd478005e490fbb117deb1c86851e4",
       "fix": "248002ac0ecc61ea6e281dac27729409238ebffe1e85fa3449037aed1e62ca5e"

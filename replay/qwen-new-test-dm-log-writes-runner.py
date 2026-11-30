@@ -30,6 +30,10 @@ class RealCrashImageProtocolTests(unittest.TestCase):
         self.assertEqual(self.protocol["case"]["pre_fix"], "c449da6ff9cb64d7f980e6f5deed4f6f82b70e39")
         self.assertEqual(self.protocol["case"]["fix"], "bd7107bd4bf26219ba9852aa6c4c817ccde0191c")
         self.assertEqual(RUNNER.LOG_WRITES_COMMIT, "7b70d8a6863c5de30933d42a7672d35d01d2dc6c")
+        for revision in ("pre_fix", "fix"):
+            archive = self.protocol["case"]["source_archives"][revision]
+            self.assertTrue(archive["url"].startswith("https://codeload.github.com/etcd-io/etcd/tar.gz/"))
+            self.assertEqual(len(archive["sha256"]), 64)
 
     def test_workload_uses_public_save_rotation_and_acknowledged_mark(self):
         workload = " ".join(self.protocol["workload"]["setup"])
@@ -90,6 +94,13 @@ class RealCrashImageProtocolTests(unittest.TestCase):
         self.assertIn("wal.SegmentSizeBytes = 4096", source)
         self.assertIn('mark("ready")', source)
         self.assertIn('mark("acknowledged")', source)
+
+    def test_probe_parser_ignores_upstream_log_lines(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "probe.log"
+            path.write_text('2026-11-30T00:00:00Z INFO wal opened\n{"mode":"recover","entries":[]}\n', encoding="utf-8")
+            self.assertEqual(RUNNER.parse_probe(path, path)["mode"], "recover")
 
     def test_expected_entries_are_exact(self):
         self.assertEqual(RUNNER.expected_entries(1), [{"index": 1, "term": 1, "data": "alpha"}])
