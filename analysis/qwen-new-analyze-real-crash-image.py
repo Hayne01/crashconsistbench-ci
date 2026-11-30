@@ -24,6 +24,9 @@ def analyze(result_path: Path) -> dict:
         "result_sha256": sha256(result_path),
         "protocol_sha256": sha256(PROTOCOL),
         "scope": "single_etcd_case_ext4_block_log_prefix_not_physical_power_loss",
+        "executed_cells": 0,
+        "l4_passed_cells": 0,
+        "ready_recovery_trees_equal": None,
         "cells": [],
         "falsifiers": [],
     }
@@ -39,6 +42,16 @@ def analyze(result_path: Path) -> dict:
         summary["status"] = "FAIL"
         return summary
     indexed = {(item["revision"], item["cut"]): item for item in cells}
+    summary["executed_cells"] = len(cells)
+    summary["l4_passed_cells"] = sum(item["L4_etcd"]["status"] == "PASS" for item in cells)
+    ready_trees = [
+        indexed[("pre_fix", "ready")]["G0"].get("actual_tree_sha256"),
+        indexed[("fix", "ready")]["G0"].get("actual_tree_sha256"),
+    ]
+    summary["ready_recovery_trees_equal"] = (
+        ready_trees[0] == ready_trees[1]
+        if all(isinstance(value, str) and value for value in ready_trees) else None
+    )
     for key in sorted(EXPECTED_CELLS):
         item = indexed[key]
         summary["cells"].append({
@@ -59,8 +72,11 @@ def analyze(result_path: Path) -> dict:
         summary["falsifiers"].append("G0 did not accept the fixed ready reference namespace")
     summary["status"] = "PASS_LEGAL_STATE_VISIBILITY_ONLY" if not summary["falsifiers"] else "FAIL"
     summary["claim_boundary"] = (
-        "Supports only a measured legal-state visibility difference for etcd #6368 on ext4 under dm-log-writes. "
-        "It does not establish real-defect detection, cross-filesystem rates, H1-H3, or physical power loss."
+        "The frozen gate passed only for a legal-state visibility difference for etcd #6368 on ext4 under "
+        "dm-log-writes. It does not establish real-defect detection, cross-filesystem rates, H1-H3, or physical power loss."
+        if summary["status"] == "PASS_LEGAL_STATE_VISIBILITY_ONLY"
+        else "The frozen legal-state visibility gate failed; no positive visibility claim is supported. "
+        "This remains a single-case ext4 dm-log-writes prefix replay, not real-defect detection, H1-H3, or physical power loss."
     )
     return summary
 
