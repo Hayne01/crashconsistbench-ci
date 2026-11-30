@@ -13,6 +13,10 @@ SPEC = importlib.util.spec_from_file_location("qwen_new_dm_runner_test", ROOT / 
 RUNNER = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = RUNNER
 SPEC.loader.exec_module(RUNNER)
+ANALYZER_SPEC = importlib.util.spec_from_file_location("qwen_new_real_crash_analyzer_test", ROOT / "analysis" / "qwen-new-analyze-real-crash-image.py")
+ANALYZER = importlib.util.module_from_spec(ANALYZER_SPEC)
+sys.modules[ANALYZER_SPEC.name] = ANALYZER
+ANALYZER_SPEC.loader.exec_module(ANALYZER)
 
 
 class RealCrashImageProtocolTests(unittest.TestCase):
@@ -106,6 +110,76 @@ class RealCrashImageProtocolTests(unittest.TestCase):
         self.assertEqual(RUNNER.expected_entries(1), [{"index": 1, "term": 1, "data": "alpha"}])
         self.assertEqual(len(RUNNER.expected_entries(2)[1]["data"]), 4000)
         self.assertEqual(RUNNER.expected_entries(3)[2]["data"], "beta")
+
+    def test_shared_gopath_link_is_replaced_without_deleting_source(self):
+        from unittest import mock
+        package_root = mock.Mock()
+        package_root.is_symlink.return_value = True
+        package_root.exists.return_value = True
+        source = mock.Mock()
+        with mock.patch.object(RUNNER.shutil, "rmtree") as rmtree:
+            RUNNER.prepare_gopath_package(package_root, source)
+        package_root.unlink.assert_called_once_with()
+        package_root.symlink_to.assert_called_once_with(source, target_is_directory=True)
+        rmtree.assert_not_called()
+
+
+class RealCrashImageAnalysisTests(unittest.TestCase):
+    def document(self, directory: Path) -> Path:
+        cells = []
+        for revision in ("pre_fix", "fix"):
+            for cut in ("ready", "acknowledged"):
+                last = 2 if cut == "ready" else 3
+                cells.append({
+                    "revision": revision, "cut": cut,
+                    "crash_image_sha256": ("a" if revision == "pre_fix" else "b") * 32 + ("1" if cut == "ready" else "2") * 32,
+                    "upstream_recovery": {"entries": RUNNER.expected_entries(last)},
+                    "G0": {"status": "FAIL" if revision == "pre_fix" and cut == "ready" else "PASS"},
+                    "L4_etcd": {"status": "PASS"},
+                })
+        path = directory / "result.json"
+        path.write_text(json.dumps({"status": "EXECUTED", "protocol_sha256": RUNNER.sha256(RUNNER.PROTOCOL),
+                                    "results": cells}), encoding="utf-8")
+        return path
+
+    def test_analyzer_accepts_only_legal_state_visibility_claim(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            summary = ANALYZER.analyze(self.document(Path(temporary)))
+        self.assertEqual(summary["status"], "PASS_LEGAL_STATE_VISIBILITY_ONLY")
+        self.assertEqual(len(summary["cells"]), 4)
+        self.assertIn("does not establish real-defect detection", summary["claim_boundary"])
+
+    def test_analyzer_does_not_promote_blocked_execution(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "result.json"
+            path.write_text(json.dumps({"status": "NOT_EVALUATED", "error": "module unavailable"}), encoding="utf-8")
+            summary = ANALYZER.analyze(path)
+        self.assertEqual(summary["status"], "NOT_EVALUATED")
+        self.assertEqual(summary["reason"], "module unavailable")
+
+    def test_analyzer_rejects_identical_ready_images(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            path = self.document(Path(temporary))
+            result = json.loads(path.read_text(encoding="utf-8"))
+            result["results"][2]["crash_image_sha256"] = result["results"][0]["crash_image_sha256"]
+            path.write_text(json.dumps(result), encoding="utf-8")
+            summary = ANALYZER.analyze(path)
+        self.assertEqual(summary["status"], "FAIL")
+        self.assertIn("ready crash images are identical", summary["falsifiers"])
+
+    def test_analyzer_rejects_acknowledged_entry_loss(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            path = self.document(Path(temporary))
+            result = json.loads(path.read_text(encoding="utf-8"))
+            result["results"][3]["L4_etcd"]["status"] = "FAIL"
+            path.write_text(json.dumps(result), encoding="utf-8")
+            summary = ANALYZER.analyze(path)
+        self.assertEqual(summary["status"], "FAIL")
+        self.assertTrue(any("contract failed" in item for item in summary["falsifiers"]))
 
 
 if __name__ == "__main__":

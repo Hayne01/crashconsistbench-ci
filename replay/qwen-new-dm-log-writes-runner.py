@@ -141,6 +141,14 @@ def copy_sparse(source: Path, destination: Path) -> None:
     subprocess.run(["cp", "--sparse=always", str(source), str(destination)], check=True)
 
 
+def prepare_gopath_package(package_root: Path, source: Path) -> None:
+    if package_root.is_symlink():
+        package_root.unlink()
+    elif package_root.exists():
+        shutil.rmtree(package_root)
+    package_root.symlink_to(source, target_is_directory=True)
+
+
 def build_probe(source: Path, binary: Path, log: Path) -> None:
     command_dir = source / "cmd" / "qwen-new-crash-probe"
     command_dir.mkdir(parents=True)
@@ -148,9 +156,7 @@ def build_probe(source: Path, binary: Path, log: Path) -> None:
     gopath = source.parent / "gopath"
     package_root = gopath / "src" / "github.com" / "coreos" / "etcd"
     package_root.parent.mkdir(parents=True, exist_ok=True)
-    if package_root.exists():
-        shutil.rmtree(package_root)
-    package_root.symlink_to(source, target_is_directory=True)
+    prepare_gopath_package(package_root, source)
     env = os.environ.copy()
     env.update({"GO111MODULE": "off", "GOPATH": str(gopath), "CGO_ENABLED": "0"})
     completed = subprocess.run(["go", "build", "-o", str(binary), "github.com/coreos/etcd/cmd/qwen-new-crash-probe"],
