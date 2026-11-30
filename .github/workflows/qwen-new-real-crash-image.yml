@@ -39,7 +39,7 @@ jobs:
         run: |
           output=runs/qwen-new-real-crash-image-2026-11-30
           if [ -d "$output" ]; then
-            tar --sparse --exclude='*-mount' -czf "$output/qwen-new-block-evidence.tar.gz" -C "$output" qwen-new-block qwen-new-result.json qwen-new-commands.jsonl qwen-new-modprobe.log 2>/dev/null || true
+            tar --sparse --exclude='*-mount' -czf "$output/qwen-new-block-evidence.tar.gz" -C "$output" qwen-new-block qwen-new-result.json qwen-new-commands.jsonl qwen-new-modprobe.log > "$output/qwen-new-block-package.log" 2>&1 || true
             find "$output" -maxdepth 2 -type f -name '*.log' -print
           fi
       - uses: actions/upload-artifact@v4
@@ -51,6 +51,7 @@ jobs:
             runs/qwen-new-real-crash-image-2026-11-30/qwen-new-result.json
             runs/qwen-new-real-crash-image-2026-11-30/qwen-new-commands.jsonl
             runs/qwen-new-real-crash-image-2026-11-30/qwen-new-modprobe.log
+            runs/qwen-new-real-crash-image-2026-11-30/qwen-new-block-package.log
             runs/qwen-new-real-crash-image-2026-11-30/qwen-new-sources/*.log
             runs/qwen-new-real-crash-image-2026-11-30/qwen-new-sources/*.tar.gz
           if-no-files-found: warn

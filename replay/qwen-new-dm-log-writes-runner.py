@@ -205,26 +205,26 @@ def create_baseline(runner: LinuxRunner, protocol: dict) -> Path:
     return baseline
 
 
-def capture(runner: LinuxRunner, revision: str, binary: Path, baseline: Path, block: dict) -> dict:
+def capture(runner: LinuxRunner, revision: str, binary: Path, baseline: Path, directory: Path, block: dict) -> dict:
     label = revision.replace("_", "-")
-    base = block / f"qwen-new-{label}-base.img"
-    log_image = block / f"qwen-new-{label}-log.img"
+    base = directory / f"qwen-new-{label}-base.img"
+    log_image = directory / f"qwen-new-{label}-log.img"
     copy_sparse(baseline, base)
     with log_image.open("wb") as stream:
         stream.truncate(block["log_image_bytes"])
-    base_device = runner.attach(base, block / f"qwen-new-{label}-base-attach.log")
-    log_device = runner.attach(log_image, block / f"qwen-new-{label}-log-attach.log")
+    base_device = runner.attach(base, directory / f"qwen-new-{label}-base-attach.log")
+    log_device = runner.attach(log_image, directory / f"qwen-new-{label}-log-attach.log")
     mapper = f"qwennew{os.getpid()}{label.replace('-', '')}"
     table = f"0 {int(Path(base).stat().st_size // 512)} log-writes {base_device} {log_device}"
-    runner.command(["dmsetup", "create", mapper, "--table", table], block / f"qwen-new-{label}-dmsetup.log")
+    runner.command(["dmsetup", "create", mapper, "--table", table], directory / f"qwen-new-{label}-dmsetup.log")
     runner.mappers.append(mapper)
-    mountpoint = block / f"qwen-new-{label}-mount"
-    runner.mount(f"/dev/mapper/{mapper}", mountpoint, block / f"qwen-new-{label}-mount.log")
+    mountpoint = directory / f"qwen-new-{label}-mount"
+    runner.mount(f"/dev/mapper/{mapper}", mountpoint, directory / f"qwen-new-{label}-mount.log")
     wal_parent = mountpoint / "qwen-new-parent"
     wal_parent.mkdir()
     env = os.environ.copy()
     env["QWEN_NEW_DM_TARGET"] = mapper
-    runner.command([str(binary), "workload", str(wal_parent / "wal")], block / f"qwen-new-{label}-workload.log", env=env)
+    runner.command([str(binary), "workload", str(wal_parent / "wal")], directory / f"qwen-new-{label}-workload.log", env=env)
     runner.cleanup()
     return {"base_image": str(base), "base_sha256": sha256(base), "log_image": str(log_image), "log_sha256": sha256(log_image)}
 
@@ -302,7 +302,7 @@ def execute(output: Path) -> dict:
             binary = Path(sources[revision]["binary"])
             references[revision] = {mark: make_reference(runner, binary, baseline, block, mark)[1]
                                     for mark in ("ready", "acknowledged")}
-            captured = capture(runner, revision, binary, baseline, protocol["execution_environment"]["block_capture"])
+            captured = capture(runner, revision, binary, baseline, block, protocol["execution_environment"]["block_capture"])
             for mark in ("ready", "acknowledged"):
                 cut_dir = block / f"qwen-new-{revision.replace('_', '-')}-{mark}"
                 cut_dir.mkdir()

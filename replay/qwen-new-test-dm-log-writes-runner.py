@@ -123,6 +123,25 @@ class RealCrashImageProtocolTests(unittest.TestCase):
         package_root.symlink_to.assert_called_once_with(source, target_is_directory=True)
         rmtree.assert_not_called()
 
+    def test_capture_separates_output_directory_from_block_config(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            baseline = directory / "baseline.img"
+            baseline.write_bytes(b"baseline")
+            runner = mock.Mock()
+            runner.attach.side_effect = ["/dev/loop1", "/dev/loop2"]
+            runner.mount.side_effect = lambda device, mountpoint, log: mountpoint.mkdir()
+            copy = mock.Mock(side_effect=lambda source, destination: destination.write_bytes(source.read_bytes()))
+            with mock.patch.object(RUNNER, "copy_sparse", copy), mock.patch.object(RUNNER, "sha256", return_value="a" * 64):
+                captured = RUNNER.capture(runner, "pre_fix", directory / "probe", baseline,
+                                          directory, {"log_image_bytes": 0})
+            self.assertEqual(captured["base_sha256"], "a" * 64)
+            runner.mount.assert_called_once()
+            runner.cleanup.assert_called_once_with()
+            self.assertEqual(runner.command.call_count, 2)
+
 
 class RealCrashImageAnalysisTests(unittest.TestCase):
     def document(self, directory: Path) -> Path:
