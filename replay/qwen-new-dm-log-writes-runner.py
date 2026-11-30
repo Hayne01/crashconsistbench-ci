@@ -59,10 +59,16 @@ def evaluate_l4(recovered: dict | None, expected: list[dict]) -> dict:
 
 
 def parse_probe(stdout_path: Path, stderr_path: Path) -> dict:
-    lines = [line for line in stdout_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    lines = []
+    for line in stdout_path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("{"):
+            continue
+        value = json.loads(line)
+        if isinstance(value, dict) and "mode" in value:
+            lines.append(value)
     if len(lines) != 1:
-        raise BlockRunError(f"expected one probe JSON line, got {len(lines)}")
-    return json.loads(lines[0])
+        raise BlockRunError(f"expected one probe JSON object, got {len(lines)}")
+    return lines[0]
 
 
 class LinuxRunner:

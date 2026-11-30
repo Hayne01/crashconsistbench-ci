@@ -24,7 +24,7 @@ type result struct {
 	Metadata  string `json:"metadata,omitempty"`
 	Entries   []entry `json:"entries"`
 	Marks     []string `json:"marks,omitempty"`
-	HardState raftpb.HardState `json:"hard_state,omitempty"`
+	HardState map[string]uint64 `json:"hard_state,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
 
@@ -63,7 +63,8 @@ func main() {
 		if err != nil {
 			fail(mode, err)
 		}
-		output := result{Mode: mode, Metadata: string(metadata), Entries: []entry{}, HardState: state}
+		output := result{Mode: mode, Metadata: string(metadata), Entries: []entry{},
+			HardState: map[string]uint64{"term": state.Term, "vote": state.Vote, "commit": state.Commit}}
 		for _, item := range entries {
 			output.Entries = append(output.Entries, entry{Index: item.Index, Term: item.Term, Data: string(item.Data)})
 		}
