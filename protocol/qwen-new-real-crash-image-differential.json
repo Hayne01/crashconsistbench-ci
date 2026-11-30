@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "study_id": "OVS-01-RCD-01",
+  "prepared_date": "2026-11-30",
+  "status": "FROZEN_DESIGN_NOT_EXECUTED",
+  "parent_protocol": "protocol/qwen-new-oracle-visibility-study.json",
+  "parent_protocol_sha256": "4db8c0846882ada9115a89506ca63210fa0547004842555e1a9f4ad192efbcc1",
+  "provenance": "authored_experimental_protocol_no_measured_results",
+  "research_question": "On identical block-log-replayed crash images, which etcd WAL states are visible at ready and acknowledged cuts, can generic tree equality reject a legal non-persisted empty segment, and does dm-log-writes expose the missing directory fsync after a later acknowledged Save?",
+  "case": {
+    "id": "etcd-6368",
+    "repository": "https://github.com/etcd-io/etcd",
+    "issue": "https://github.com/etcd-io/etcd/issues/6368",
+    "pull_request": "https://github.com/etcd-io/etcd/pull/6381",
+    "pre_fix": "c449da6ff9cb64d7f980e6f5deed4f6f82b70e39",
+    "fix": "bd7107bd4bf26219ba9852aa6c4c817ccde0191c",
+    "source_archive_sha256": {
+      "pre_fix": "1e1680c234bee449ed9343371a8d4f95d0fd478005e490fbb117deb1c86851e4",
+      "fix": "248002ac0ecc61ea6e281dac27729409238ebffe1e85fa3449037aed1e62ca5e"
+    },
+    "defect": "The WAL segment rename is not followed by a WAL-directory fsync. A successful Save after rotation acknowledges an entry whose final segment name need not survive."
+  },
+  "execution_environment": {
+    "required": "Linux VM with root, loop devices, device-mapper, dm-log-writes, ext4 and XFS",
+    "initial_filesystem": "ext4",
+    "filesystem_matrix": ["ext4"],
+    "deferred": ["xfs"],
+    "block_capture": {
+      "module": "dm-log-writes",
+      "userspace_commit": "7b70d8a6863c5de30933d42a7672d35d01d2dc6c",
+      "userspace_source": "https://github.com/josefbacik/log-writes",
+      "base_image_bytes": 2147483648,
+      "log_image_bytes": 8589934592,
+      "replay_semantics": "Replay only a common-base prefix ending at an explicit mark. Do not reorder, discard, or synthesize blocks.",
+      "mark_semantics": "dmsetup message inserts a log mark and does not itself flush pending writes.",
+      "repeats_per_cell": 1,
+      "independent_unit": "source_revision_by_filesystem_by_cut_not_repeat"
+    },
+    "excluded_claims": [
+      "physical power loss",
+      "device or controller cache loss",
+      "arbitrary block permutation",
+      "general ext4/XFS visibility estimation",
+      "LevelDB or Pebble execution"
+    ]
+  },
+  "workload": {
+    "implementation": "Standalone command importing the historical upstream wal package through its public API; no upstream source file is modified.",
+    "setup": [
+      "Create and fsync the WAL parent directory so the experiment isolates segment rotation rather than initial WAL-directory publication.",
+      "Set wal.SegmentSizeBytes to 4096 bytes.",
+      "Create WAL with metadata qwen-new-etcd-6368.",
+      "Save raft entry index=1 term=1 data=alpha and require success.",
+      "Save raft entry index=2 term=1 with 4000 rotation bytes; this Save crosses the segment limit, synchronizes the old tail, and returns after cut.",
+      "Insert mark ready after the rotating Save returns and before Save(entry 3).",
+      "Save raft entry index=3 term=1 data=beta and require success.",
+      "Insert mark acknowledged immediately after Save returns and before any close, later sync, or recovery.",
+      "Terminate without WAL Close; process exit is not a durability barrier."
+    ],
+    "acknowledgement_rule": "Save returns success and mustSync is true because len(ents)!=0; therefore the entry is covered by the historical WAL synchronous-save contract.",
+    "entries": [
+      {"index": 1, "term": 1, "data": "alpha"},
+      {"index": 2, "term": 1, "data": "4000 ASCII rotation bytes"},
+      {"index": 3, "term": 1, "data": "beta"}
+    ],
+    "metadata": "qwen-new-etcd-6368",
+    "hard_state": {"term": 1, "vote": 0, "commit": 0},
+    "unacknowledged_control": "A separate process-crash run without block replay may retain both names; it is not evidence of persistence and is not scored."
+  },
+  "cuts": [
+    {
+      "id": "ready",
+      "mark": "ready",
+      "acknowledged_indices": [1, 2],
+      "contract": "Recover exactly entries 1 and 2; absence of the not-yet-written third entry is legal.",
+      "namespace_prediction": {
+        "pre_fix": "Only segment 0 is reachable at the mark: the empty segment-1 rename has not been flushed. This is legal because entry 3 is not acknowledged.",
+        "fix": "Segment 0 and the empty segment 1 are reachable because the added WAL-directory fsync flushes the rename."
+      }
+    },
+    {
+      "id": "acknowledged",
+      "mark": "acknowledged",
+      "acknowledged_indices": [1, 2, 3],
+      "contract": "Recover entries 1, 2 and 3 in order; loss of entry 3 violates synchronous Save.",
+      "namespace_prediction": {
+        "pre_fix": "The later Save(entry 3) fdatasync issues a block flush that also admits the earlier rename to the dm-log-writes log. Both segment names are therefore predicted reachable in this block model.",
+        "fix": "Segment 1 is reachable because the added WAL-directory fsync flushes the rename; recovery returns entries 1, 2 and 3."
+      }
+    }
+  ],
+  "image_protocol": {
+    "common_baseline": "After mkfs and before workload, create one raw baseline image by reading the loop device while unmounted.",
+    "per_cut": "Copy the common baseline to a fresh replay image, attach it to loop, and replay the captured log with --end-mark <mark>.",
+    "preservation": "Retain baseline, full log, each replay image, SHA-256 hashes, replay-log stdout/stderr and return codes.",
+    "validation": "Reject missing marks, nonempty replay stderr indicating unsupported operations, replay errors, or hash mismatches. Unsupported discard fallback invalidates the run.",
+    "recovery": "Copy each replay image to a fresh loop device, mount read-write only in the recovery copy, run upstream Open/ReadAll, record results, then unmount. Never run recovery on the preserved crash image."
+  },
+  "oracles": {
+    "upstream_recovery": {
+      "role": "system_under_test_not_independent_correctness_oracle",
+      "operation": "wal.Open(walDir, walpb.Snapshot{}).ReadAll()",
+      "record": ["open_error", "metadata", "entries", "hard_state", "returncode"]
+    },
+    "G0": {
+      "definition": "Exact post-recovery file-tree SHA-256 equality to a separately generated same-revision same-cut acknowledged reference image after upstream recovery.",
+      "reference": "For ready use an entries-1-and-2 reference; for acknowledged use an entries-1-2-and-3 reference. References are generated by successful synchronous saves followed by an explicit WAL-directory fsync, unmount, and the same upstream recovery.",
+      "limitation": "This is deliberately a strong byte-equality baseline, not LevelDB's test suite. It may reject legal namespace layouts and cannot establish logical durability by itself."
+    },
+    "L4_etcd": {
+      "definition": "etcd-specific acknowledged-WAL contract over one preserved image; it does not reuse the TideKV binary parser.",
+      "required_checks": [
+        "upstream Open and ReadAll succeed",
+        "recovered metadata equals workload metadata",
+        "every acknowledged index and term/data value is recovered exactly once and in order",
+        "no recovered entry exceeds the cut's maximum acknowledged index",
+        "recovered entries form a contiguous prefix starting at index 1",
+        "hard_state does not exceed the workload state",
+        "all WAL segment names are canonical and referenced segments are readable",
+        "an absent or extra temporary file alone is not a failure"
+      ],
+      "composition": "Any contract failure is FAIL; unavailable upstream recovery evidence is NOT_EVALUATED; only complete evidence is PASS."
+    }
+  },
+  "predictions_not_results": {
+    "pre_fix_ready": "upstream recovery returns entries 1 and 2; L4 PASS; G0 is predicted FAIL because the legal empty segment 1 is absent.",
+    "fix_ready": "upstream recovery returns entries 1 and 2; L4 PASS; G0 is predicted PASS.",
+    "acknowledged_both_revisions": "Both return entries 1, 2 and 3 and pass L4. The later fdatasync is predicted to flush the earlier rename in dm-log-writes, so this model is not expected to expose the real defect at the acknowledged cut.",
+    "falsifiers": [
+      "dm-log-writes or replay-log is unavailable or replay is rejected",
+      "pre-fix and fixed ready images do not differ at the segment-1 directory entry",
+      "pre-fix ready recovery loses either acknowledged entry 1 or 2",
+      "either revision fails the acknowledged entry-1-2-3 contract",
+      "the ready-cut namespace difference cannot be attributed to the source-level directory-fsync change",
+      "a result requires arbitrary block reordering or unsupported physical-cache assumptions",
+      "upstream recovery failure is counted as successful detection rather than reported separately"
+    ]
+  },
+  "analysis": {
+    "primary": "Per-cut paired outcome table: revision, filesystem, mark, upstream result, G0, L4, evidence hashes.",
+    "claim_gate": "A legal-state visibility result requires different ready images, L4 PASS in both revisions, and no acknowledged-entry loss in any cell. No real-defect detection or H1/H2/H3 rate is established by this case.",
+    "unknown_handling": "Build, module, replay, mount, or recovery errors are BLOCKED/NOT_EVALUATED, never PASS.",
+    "negative_control": "The ready cut must preserve the entries-1-and-2 contract in both revisions; it checks that L4 does not demand not-yet-acknowledged entry 3."
+  },
+  "completion_gate": [
+    "Both pinned source archives match their recorded SHA-256.",
+    "Instrumentation diff contains observation markers and mark hooks only.",
+    "dm-log-writes is loaded and both marks are observed in the real log.",
+    "Every image is replayed from the same baseline with an explicit end mark.",
+    "Preserved image hashes and all command return codes are retained.",
+    "Upstream recovery and L4 run on the same preserved image content.",
+    "Results remain NOT_EVALUATED if any gate fails."
+  ]
+}

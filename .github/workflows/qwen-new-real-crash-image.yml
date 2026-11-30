@@ -1,0 +1,55 @@
+name: qwen-new-real-crash-image
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'protocol/qwen-new-real-crash-image-differential.json'
+      - 'replay/qwen-new-etcd-wal-probe.go'
+      - 'replay/qwen-new-dm-log-writes-runner.py'
+      - 'replay/qwen-new-test-dm-log-writes-runner.py'
+      - '.github/workflows/qwen-new-real-crash-image.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  block-replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.12'
+          cache: false
+      - name: Install block replay tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential git e2fsprogs util-linux
+      - name: Test frozen contract
+        run: python3 replay/qwen-new-test-dm-log-writes-runner.py -v
+      - name: Capture and replay real WAL prefixes
+        run: |
+          mkdir -p runs
+          python3 replay/qwen-new-dm-log-writes-runner.py --output runs/qwen-new-real-crash-image-2026-11-30
+      - name: Package raw evidence
+        if: always()
+        run: |
+          output=runs/qwen-new-real-crash-image-2026-11-30
+          if [ -d "$output" ]; then
+            tar --sparse --exclude='*-mount' -czf "$output/qwen-new-block-evidence.tar.gz" -C "$output" qwen-new-block qwen-new-result.json qwen-new-commands.jsonl qwen-new-modprobe.log 2>/dev/null || true
+            find "$output" -maxdepth 2 -type f -name '*.log' -print
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qwen-new-real-crash-image-evidence
+          path: |
+            runs/qwen-new-real-crash-image-2026-11-30/qwen-new-block-evidence.tar.gz
+            runs/qwen-new-real-crash-image-2026-11-30/qwen-new-result.json
+            runs/qwen-new-real-crash-image-2026-11-30/qwen-new-commands.jsonl
+            runs/qwen-new-real-crash-image-2026-11-30/qwen-new-modprobe.log
+            runs/qwen-new-real-crash-image-2026-11-30/qwen-new-sources/*.log
+            runs/qwen-new-real-crash-image-2026-11-30/qwen-new-sources/*.tar.gz
+          if-no-files-found: warn
