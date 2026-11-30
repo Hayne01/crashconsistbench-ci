@@ -8,6 +8,7 @@ on:
       - 'replay/qwen-new-etcd-wal-probe.go'
       - 'replay/qwen-new-dm-log-writes-runner.py'
       - 'replay/qwen-new-test-dm-log-writes-runner.py'
+      - 'analysis/qwen-new-analyze-real-crash-image.py'
       - '.github/workflows/qwen-new-real-crash-image.yml'
 
 permissions:
